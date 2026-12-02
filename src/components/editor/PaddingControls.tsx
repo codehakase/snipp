@@ -1,4 +1,5 @@
 import { ColorPicker } from './ColorPicker';
+import { gradientPresets } from '@/lib/screenshotBackgrounds';
 
 interface PaddingControlsProps {
   padding: { top: number; right: number; bottom: number; left: number };
@@ -38,17 +39,6 @@ const backgroundPresets = [
   { color: '#10b981', label: 'Green' },
 ];
 
-// Gradient presets
-const gradientPresets = [
-  { value: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)', label: 'Purple Blue' },
-  { value: 'linear-gradient(135deg, #f093fb 0%, #f5576c 100%)', label: 'Pink Red' },
-  { value: 'linear-gradient(135deg, #4facfe 0%, #00f2fe 100%)', label: 'Blue Cyan' },
-  { value: 'linear-gradient(135deg, #43e97b 0%, #38f9d7 100%)', label: 'Green Teal' },
-  { value: 'linear-gradient(135deg, #fa709a 0%, #fee140 100%)', label: 'Pink Yellow' },
-  { value: 'linear-gradient(135deg, #a8edea 0%, #fed6e3 100%)', label: 'Soft Pastel' },
-  { value: 'linear-gradient(135deg, #ff9a9e 0%, #fecfef 100%)', label: 'Warm Pink' },
-  { value: 'linear-gradient(135deg, #2c3e50 0%, #4ca1af 100%)', label: 'Dark Teal' },
-];
 
 const zoomPresets = [
   { label: '25%', value: 0.25 },

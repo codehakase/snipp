@@ -7,6 +7,7 @@ export interface ScreenshotData {
 
 export interface EditorData {
   base64_image: string;
+  gradient_id: string;
   filename?: string;
   timestamp: number;
   file_path?: string | null;
@@ -17,6 +18,8 @@ export interface AppConfig {
   capture_hotkey: string;
   auto_copy_after_capture: boolean;
   auto_copy_after_edit: boolean;
+  default_gradient_id: string;
+  auto_apply_capture_background: boolean;
 }
 
 export interface TauriCommand {

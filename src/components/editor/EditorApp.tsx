@@ -5,6 +5,8 @@ import { ToolSettings } from './ToolSettings';
 import { PaddingControls } from './PaddingControls';
 import { useEditor } from '@/hooks/useEditor';
 import { invoke } from '@/lib/tauri';
+import { defaultFramePadding, defaultFrameRadius, getGradientPreset } from '@/lib/screenshotBackgrounds';
+import type { EditorData } from '@/types';
 import { Save, Copy, X, Settings2, Undo2, Redo2 } from 'lucide-react';
 
 export type ToolType = 'select' | 'rect' | 'ellipse' | 'arrow' | 'line' | 'text' | 'blur';
@@ -21,23 +23,40 @@ export interface EditorState {
 }
 
 export function EditorApp() {
-  const {
-    imageData,
-    timestamp,
-    canvasRef,
-    exportCanvas,
-  } = useEditor();
+  const { editorData, canvasRef, exportCanvas } = useEditor();
+  if (!editorData) {
+    return (
+      <div className="w-screen h-screen flex items-center justify-center bg-neutral-900">
+        <div className="text-neutral-400">Loading editor...</div>
+      </div>
+    );
+  }
 
-  const [editorState, setEditorState] = useState<EditorState>({
+  return <EditorSession editorData={editorData} canvasRef={canvasRef} exportCanvas={exportCanvas} />;
+}
+
+type EditorSessionProps = Pick<ReturnType<typeof useEditor>, 'canvasRef' | 'exportCanvas'> & {
+  editorData: EditorData;
+};
+
+function EditorSession({ editorData, canvasRef, exportCanvas }: EditorSessionProps) {
+  const { base64_image: imageData, timestamp, gradient_id: gradientId } = editorData;
+
+  const [editorState, setEditorState] = useState<EditorState>(() => ({
     tool: 'select',
     color: '#ff0000',
     strokeWidth: 3,
     fontSize: 24,
-    padding: { top: 32, right: 32, bottom: 32, left: 32 },
-    backgroundColor: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
-    borderRadius: 12,
+    padding: {
+      top: defaultFramePadding,
+      right: defaultFramePadding,
+      bottom: defaultFramePadding,
+      left: defaultFramePadding,
+    },
+    backgroundColor: getGradientPreset(gradientId).value,
+    borderRadius: defaultFrameRadius,
     zoom: 0, // 0 = auto-fit (will be calculated)
-  });
+  }));
 
   const canvasContainerRef = useRef<HTMLDivElement>(null);
   const [containerSize, setContainerSize] = useState({ width: 0, height: 0 });
@@ -192,14 +211,6 @@ export function EditorApp() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleClose, handleSave, handleCopy, handleToolChange, handleUndo, handleRedo]);
-
-  if (!imageData) {
-    return (
-      <div className="w-screen h-screen flex items-center justify-center bg-neutral-900">
-        <div className="text-neutral-400">Loading editor...</div>
-      </div>
-    );
-  }
 
   return (
     <div className="w-screen h-screen flex flex-col bg-neutral-900 overflow-hidden">

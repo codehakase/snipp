@@ -222,7 +222,7 @@ fn show_capture_shelf_window(app: &AppHandle) -> Result<(), Box<dyn std::error::
 fn trigger_screen_capture(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        match crate::capture_full_screen(app_handle.clone(), app_handle.state::<ConfigState>()).await {
+        match crate::capture_full_screen(app_handle).await {
             Ok(_) => log::debug!("Full screen capture completed successfully"),
             Err(e) => log::error!("Failed to capture full screen: {}", e),
         }
@@ -233,7 +233,7 @@ fn trigger_screen_capture(app: &AppHandle) -> Result<(), Box<dyn std::error::Err
 fn trigger_area_capture(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        match crate::capture_screenshot(app_handle.clone(), app_handle.state::<ConfigState>()).await {
+        match crate::capture_screenshot(app_handle).await {
             Ok(_) => log::debug!("Area capture completed successfully"),
             Err(e) => log::error!("Failed to capture area: {}", e),
         }

@@ -1,0 +1,15 @@
+{
+  "defaultId": "purple-blue",
+  "padding": 32,
+  "radius": 12,
+  "presets": [
+    { "id": "purple-blue", "label": "Purple Blue", "angle": 135, "start": "#667eea", "end": "#764ba2" },
+    { "id": "pink-red", "label": "Pink Red", "angle": 135, "start": "#f093fb", "end": "#f5576c" },
+    { "id": "blue-cyan", "label": "Blue Cyan", "angle": 135, "start": "#4facfe", "end": "#00f2fe" },
+    { "id": "green-teal", "label": "Green Teal", "angle": 135, "start": "#43e97b", "end": "#38f9d7" },
+    { "id": "pink-yellow", "label": "Pink Yellow", "angle": 135, "start": "#fa709a", "end": "#fee140" },
+    { "id": "soft-pastel", "label": "Soft Pastel", "angle": 135, "start": "#a8edea", "end": "#fed6e3" },
+    { "id": "warm-pink", "label": "Warm Pink", "angle": 135, "start": "#ff9a9e", "end": "#fecfef" },
+    { "id": "dark-teal", "label": "Dark Teal", "angle": 135, "start": "#2c3e50", "end": "#4ca1af" }
+  ]
+}

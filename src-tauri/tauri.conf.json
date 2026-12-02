@@ -15,9 +15,11 @@
     "windows": [
       {
         "label": "main",
-        "title": "Snipp",
-        "width": 580,
-        "height": 720,
+        "title": "Snipp Preferences",
+        "width": 740,
+        "height": 560,
+        "minWidth": 410,
+        "minHeight": 400,
         "visible": true,
         "center": true
       },
