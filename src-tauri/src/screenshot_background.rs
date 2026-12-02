@@ -1,6 +1,7 @@
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+use image::{codecs::png::PngDecoder, io::Limits, DynamicImage, ImageDecoder, Rgba, RgbaImage};
+use moxcms::{ColorProfile, Layout, RenderingIntent, TransformOptions};
 use serde::Deserialize;
-use std::{io::Cursor, sync::OnceLock};
+use std::sync::OnceLock;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,15 +48,59 @@ pub fn apply_gradient(png: &[u8], id: &str) -> Result<Vec<u8>, String> {
         .iter()
         .find(|preset| preset.id == id)
         .ok_or_else(|| format!("Unknown screenshot gradient: {id}"))?;
-    let source = image::load_from_memory_with_format(png, ImageFormat::Png)
-        .map_err(|error| format!("Failed to decode screenshot PNG: {error}"))?
-        .into_rgba8();
+    let source = decode_srgb(png)?;
     let framed = frame_image(&source, preset, catalog.padding, catalog.radius)?;
-    let mut output = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(framed)
-        .write_to(&mut output, ImageFormat::Png)
-        .map_err(|error| format!("Failed to encode styled screenshot: {error}"))?;
-    Ok(output.into_inner())
+
+    let mut output = Vec::new();
+    let mut encoder = png::Encoder::new(&mut output, framed.width(), framed.height());
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+    let encode_error = |error| format!("Failed to encode styled screenshot: {error}");
+    let mut writer = encoder.write_header().map_err(encode_error)?;
+    writer
+        .write_image_data(framed.as_raw())
+        .map_err(encode_error)?;
+    writer.finish().map_err(encode_error)?;
+    Ok(output)
+}
+
+fn decode_srgb(png: &[u8]) -> Result<RgbaImage, String> {
+    let decode_error = |error| format!("Failed to decode screenshot PNG: {error}");
+    let mut limits = Limits::default();
+    let mut decoder = PngDecoder::with_limits(png, limits.clone()).map_err(decode_error)?;
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(decode_error)?;
+    decoder.set_limits(limits).map_err(decode_error)?;
+    let profile = decoder.icc_profile();
+    let source = DynamicImage::from_decoder(decoder).map_err(decode_error)?;
+    let Some(profile) = profile else {
+        return Ok(source.into_rgba8());
+    };
+
+    let profile = ColorProfile::new_from_slice(&profile)
+        .map_err(|error| format!("Invalid screenshot ICC profile: {error}"))?;
+    let (width, height) = (source.width(), source.height());
+    let (layout, pixels) = if source.color().has_color() {
+        (Layout::Rgba, source.into_rgba8().into_raw())
+    } else {
+        (Layout::GrayAlpha, source.into_luma_alpha8().into_raw())
+    };
+    let options = TransformOptions {
+        rendering_intent: RenderingIntent::RelativeColorimetric,
+        ..TransformOptions::default()
+    };
+    let transform = profile
+        .create_transform_8bit(layout, &ColorProfile::new_srgb(), Layout::Rgba, options)
+        .map_err(|error| format!("Cannot create screenshot color transform: {error}"))?;
+    let mut srgb = RgbaImage::new(width, height);
+    transform
+        .transform(&pixels, srgb.as_mut())
+        .map_err(|error| format!("Cannot convert screenshot to sRGB: {error}"))?;
+    Ok(srgb)
 }
 
 fn frame_image(
@@ -180,7 +225,8 @@ fn rounded_coverage(x: u32, y: u32, width: u32, height: u32, radius: f64) -> u8 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use image::ImageFormat;
+    use std::{collections::HashSet, io::Cursor};
 
     #[test]
     fn catalog_has_valid_unique_presets_and_default() {
@@ -204,6 +250,11 @@ mod tests {
             .unwrap();
 
         let styled = apply_gradient(png.get_ref(), default_gradient_id()).unwrap();
+        let reader = png::Decoder::new(styled.as_slice()).read_info().unwrap();
+        assert_eq!(
+            reader.info().srgb,
+            Some(png::SrgbRenderingIntent::RelativeColorimetric)
+        );
         let output = image::load_from_memory(&styled).unwrap().into_rgba8();
         let pad = catalog().unwrap().padding;
         assert_eq!(output.dimensions(), (48 + 2 * pad, 20 + 2 * pad));
@@ -214,6 +265,35 @@ mod tests {
         assert_eq!(inner_corner[3], 255);
         assert_ne!(inner_corner[..3], [230, 0, 15]);
         assert!((1..255).contains(&output.get_pixel(3, 2).0[3]));
+    }
+
+    #[test]
+    fn converts_display_p3_to_srgb_before_framing() {
+        let sample = [180, 100, 80, 255];
+        let mut source = RgbaImage::from_pixel(48, 48, Rgba(sample));
+        source.put_pixel(0, 0, Rgba([180, 100, 80, 128]));
+        let mut info = png::Info::with_size(source.width(), source.height());
+        info.color_type = png::ColorType::Rgba;
+        info.icc_profile = Some(ColorProfile::new_display_p3().encode().unwrap().into());
+        let mut png = Vec::new();
+        let mut writer = png::Encoder::with_info(&mut png, info)
+            .unwrap()
+            .write_header()
+            .unwrap();
+        writer.write_image_data(source.as_raw()).unwrap();
+        writer.finish().unwrap();
+
+        assert_eq!(decode_srgb(&png).unwrap().get_pixel(0, 0).0[3], 128);
+        let styled = apply_gradient(&png, default_gradient_id()).unwrap();
+        let output = image::load_from_memory(&styled).unwrap().into_rgba8();
+        let center = catalog().unwrap().padding + 24;
+        let pixel = output.get_pixel(center, center).0;
+        for (actual, expected) in pixel.into_iter().zip([193, 95, 74, 255]) {
+            assert!(
+                actual.abs_diff(expected) <= 1,
+                "Unexpected sRGB pixel: {pixel:?}"
+            );
+        }
     }
 
     #[test]

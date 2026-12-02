@@ -4166,6 +4166,8 @@ dependencies = [
  "env_logger",
  "image 0.24.9",
  "log",
+ "moxcms",
+ "png 0.17.16",
  "rusqlite",
  "serde",
  "serde_json",

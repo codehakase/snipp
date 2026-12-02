@@ -1,6 +1,6 @@
 use crate::screenshot_background::{default_gradient_id, is_gradient_preset};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -36,33 +36,42 @@ impl AppConfig {
     pub fn load() -> Result<Self, Box<dyn std::error::Error>> {
         let config_path = Self::get_config_path()?;
         log::debug!("config path: {}", config_path.to_string_lossy());
+        Self::load_from_path(&config_path)
+    }
 
+    fn load_from_path(config_path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         if config_path.exists() {
-            let contents = std::fs::read_to_string(&config_path)?;
+            let contents = std::fs::read_to_string(config_path)?;
             let mut config: AppConfig = serde_json::from_str(&contents)?;
             let hotkey_changed = config.normalize_hotkeys();
             let gradient_changed = config.normalize_gradient();
-            if hotkey_changed || gradient_changed {
-                config.save()?;
+            if hotkey_changed {
+                config.save_to_path(config_path)?;
+            } else if gradient_changed {
+                if let Err(error) = config.save_to_path(config_path) {
+                    log::warn!("Could not save default gradient fallback: {error}");
+                }
             }
             Ok(config)
         } else {
             let mut config = AppConfig::default();
             config.normalize_hotkeys();
-            config.save()?;
+            config.save_to_path(config_path)?;
             Ok(config)
         }
     }
 
     pub fn save(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let config_path = Self::get_config_path()?;
+        self.save_to_path(&Self::get_config_path()?)
+    }
 
+    fn save_to_path(&self, config_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(parent) = config_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
         let contents = serde_json::to_string_pretty(self)?;
-        std::fs::write(&config_path, contents)?;
+        std::fs::write(config_path, contents)?;
         Ok(())
     }
 
@@ -294,6 +303,27 @@ mod tests {
         assert!(config.normalize_gradient());
         assert_eq!(config.default_gradient_id, default_gradient_id());
         assert!(config.auto_apply_capture_background);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unknown_gradient_in_read_only_config_loads_with_the_default() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = AppConfig {
+            default_gradient_id: "missing".to_owned(),
+            auto_apply_capture_background: true,
+            ..AppConfig::default()
+        };
+        config.save_to_path(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(config.save_to_path(&path).is_err());
+
+        let loaded = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(loaded.default_gradient_id, default_gradient_id());
+        assert!(loaded.auto_apply_capture_background);
     }
 
     #[test]
