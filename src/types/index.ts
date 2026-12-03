@@ -7,6 +7,7 @@ export interface ScreenshotData {
 
 export interface EditorData {
   base64_image: string;
+  gradient_id: string;
   filename?: string;
   timestamp: number;
   file_path?: string | null;
@@ -17,6 +18,8 @@ export interface AppConfig {
   capture_hotkey: string;
   auto_copy_after_capture: boolean;
   auto_copy_after_edit: boolean;
+  default_gradient_id: string;
+  auto_apply_capture_background: boolean;
 }
 
 export interface TauriCommand {
@@ -36,7 +39,7 @@ export interface TauriCommand {
   save_edited_screenshot: (args: { base64Image: string; timestamp: number }) => Promise<string>;
   copy_edited_screenshot: (args: { base64Image: string; timestamp: number }) => Promise<void>;
   prepare_drag_file: (args: { timestamp: number }) => Promise<string>;
-  cleanup_drag_file: (args: { timestamp: number }) => Promise<void>;
+  cleanup_drag_file: (args: { path: string }) => Promise<void>;
   get_recent_screenshots: () => Promise<Array<Record<string, unknown>>>;
   copy_screenshot_from_path: (args: { filePath: string }) => Promise<void>;
   open_in_finder: (args: { filePath: string }) => Promise<void>;

@@ -5,37 +5,39 @@ import type { EditorData } from '@/types';
 import type { CanvasRef } from '@/components/editor/AnnotationCanvas';
 
 export const useEditor = () => {
-  const [imageData, setImageData] = useState<string | null>(null);
-  const [timestamp, setTimestamp] = useState<number | null>(null);
+  const [editorData, setEditorData] = useState<EditorData | null>(null);
   const canvasRef = useRef<CanvasRef>(null);
 
   useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
     const setupListener = async () => {
       try {
-        debugLog('Setting up editor-data listener...');
-        const unlisten = await listen('editor-data', (data: EditorData) => {
-          debugLog('Received editor-data event');
-          setImageData(data.base64_image);
-          setTimestamp(data.timestamp);
+        const stopListening = await listen('editor-data', (data) => {
+          if (disposed || !data || typeof data.base64_image !== 'string' ||
+              !data.base64_image || typeof data.gradient_id !== 'string' ||
+              !Number.isSafeInteger(data.timestamp) || data.timestamp <= 0) return;
+
+          setEditorData(current => current ?? data);
         });
-        debugLog('Editor listener setup successfully');
+        if (disposed) {
+          stopListening();
+          return;
+        }
+
+        unlisten = stopListening;
         await emit('editor-ready', {});
-        debugLog('Emitted editor-ready signal');
-        return unlisten;
       } catch (error) {
-        console.error('Failed to setup editor listener:', error);
+        if (!disposed) debugLog('Failed to set up editor listener:', error);
       }
     };
 
-    let unlisten: (() => void) | undefined;
-    setupListener().then((fn) => {
-      unlisten = fn;
-    });
+    void setupListener();
 
     return () => {
-      if (unlisten) {
-        unlisten();
-      }
+      disposed = true;
+      unlisten?.();
     };
   }, []);
 
@@ -50,8 +52,7 @@ export const useEditor = () => {
   }, []);
 
   return {
-    imageData,
-    timestamp,
+    editorData,
     canvasRef,
     exportCanvas,
   };

@@ -1,8 +1,13 @@
-import { useEffect, useState, useCallback } from 'react';
-import { Camera, EyeOff, Folder, Keyboard, Check, AlertCircle, X, Maximize, Edit3 } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { useEffect, useId, useState, type ReactNode } from 'react';
+import {
+  AlertCircle, Camera, Check, ChevronRight, EyeOff, Folder, Keyboard, Layers2,
+  Monitor, Scan, X,
+} from 'lucide-react';
 import { invoke } from '@/lib/tauri';
+import { debugLog } from '@/lib/utils';
+import { getGradientPreset, gradientPresets } from '@/lib/screenshotBackgrounds';
 import type { AppConfig } from '@/types';
+import './Dashboard.css';
 
 const formatHotkeyForDisplay = (hotkey: string): string => {
   return hotkey
@@ -40,409 +45,327 @@ const codeToKey = (code: string): string | null => {
 
 const MODIFIER_KEYS = new Set(['Meta', 'Control', 'Shift', 'Alt']);
 
+const sections = [
+  { id: 'capture', label: 'Capture', icon: Scan },
+  { id: 'backgrounds', label: 'Backgrounds', icon: Layers2 },
+  { id: 'shortcuts', label: 'Shortcuts', icon: Keyboard },
+  { id: 'storage', label: 'Storage', icon: Folder },
+] as const;
+
+function SettingRow({ title, description, children }: {
+  title: string;
+  description?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="preferences-row">
+      <div className="preferences-row-copy">
+        <p className="preferences-row-title">{title}</p>
+        {description && <p className="preferences-description">{description}</p>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function Toggle({ label, description, checked, onChange }: {
+  label: string;
+  description: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  const descriptionId = useId();
+  return (
+    <label className="preferences-row preferences-toggle">
+      <span className="preferences-row-copy">
+        <span className="preferences-row-title">{label}</span>
+        <span id={descriptionId} className="preferences-description">{description}</span>
+      </span>
+      <input type="checkbox" role="switch" aria-label={label} aria-describedby={descriptionId} checked={checked}
+        onChange={event => onChange(event.target.checked)} />
+      <span className="preferences-switch" aria-hidden="true" />
+    </label>
+  );
+}
+
 export function Dashboard() {
+  const [section, setSection] = useState<(typeof sections)[number]['id']>('capture');
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [originalConfig, setOriginalConfig] = useState<AppConfig | null>(null);
-  const [hasChanges, setHasChanges] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [successMessage, setSuccessMessage] = useState<string | null>(null);
-  const [editingShortcut, setEditingShortcut] = useState<string | null>(null);
-  const [tempHotkey, setTempHotkey] = useState<string>('');
-  const [isLoading, setIsLoading] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [editingShortcut, setEditingShortcut] = useState(false);
+  const [tempHotkey, setTempHotkey] = useState('');
+  const [captureInProgress, setCaptureInProgress] = useState(false);
+  const hasChanges = JSON.stringify(config) !== JSON.stringify(originalConfig);
 
   useEffect(() => {
-    loadConfig();
-  }, []);
-
-  const loadConfig = async () => {
-    try {
-      const loadedConfig = await invoke('get_config');
+    let disposed = false;
+    invoke('get_config').then(loadedConfig => {
+      if (disposed) return;
       setConfig(loadedConfig);
       setOriginalConfig(loadedConfig);
-      setHasChanges(false);
-    } catch (err) {
-      setError('Failed to load configuration');
-      console.error(err);
-    }
-  };
+    }).catch(loadError => {
+      if (disposed) return;
+      setError('Could not load preferences.');
+      debugLog('Failed to load preferences:', loadError);
+    });
+    return () => { disposed = true; };
+  }, []);
 
-  const handleConfigChange = (updates: Partial<AppConfig>) => {
-    if (!config || !originalConfig) return;
-    
-    const newConfig = { ...config, ...updates };
-    setConfig(newConfig);
-    setHasChanges(JSON.stringify(newConfig) !== JSON.stringify(originalConfig));
+  useEffect(() => {
+    if (!saved) return;
+    const timeout = setTimeout(() => setSaved(false), 3000);
+    return () => clearTimeout(timeout);
+  }, [saved]);
+
+  const updateDraft = (updates: Partial<AppConfig>) => {
+    setConfig(current => current ? { ...current, ...updates } : current);
     setError(null);
+    setSaved(false);
   };
 
-  const handleSave = async () => {
-    if (!config) return;
-    
+  const save = async () => {
+    if (!config || isSaving) return;
     setIsSaving(true);
     setError(null);
-    
     try {
       await invoke('update_config', { newConfig: config });
       setOriginalConfig(config);
-      setHasChanges(false);
-      setSuccessMessage('Settings saved successfully!');
-      setTimeout(() => setSuccessMessage(null), 3000);
-    } catch (err) {
-      setError('Failed to save settings. Please try again.');
-      console.error(err);
+      setSaved(true);
+    } catch (saveError) {
+      setError('Could not save preferences. Please try again.');
+      debugLog('Failed to save preferences:', saveError);
     } finally {
       setIsSaving(false);
     }
   };
 
-  const handleBrowseLocation = async () => {
+  const browse = async () => {
     try {
       const folder = await invoke('choose_save_location');
-      if (folder) {
-        handleConfigChange({ default_save_location: folder });
-      }
-    } catch (err) {
-      console.error('Failed to choose save location:', err);
+      if (folder) updateDraft({ default_save_location: folder });
+    } catch (browseError) {
+      setError('Could not choose a save folder.');
+      debugLog('Failed to choose save location:', browseError);
     }
   };
-
-  const startEditingShortcut = (shortcutId: string) => {
-    if (!config) return;
-    setEditingShortcut(shortcutId);
-    setTempHotkey('');
-  };
-
-  const cancelEditingShortcut = () => {
-    setEditingShortcut(null);
-    setTempHotkey('');
-  };
-
-  const handleKeyDown = useCallback((event: KeyboardEvent) => {
-    if (!editingShortcut) return;
-
-    event.preventDefault();
-
-    if (event.key === 'Escape') {
-      cancelEditingShortcut();
-      return;
-    }
-
-    // Canonical macOS order ⌃ ⌥ ⇧ ⌘; Ctrl and Cmd are kept separate so the
-    // hyper chord (⌃⌥⇧⌘) is representable.
-    const modifiers: string[] = [];
-    if (event.ctrlKey)  modifiers.push('⌃');
-    if (event.altKey)   modifiers.push('⌥');
-    if (event.shiftKey) modifiers.push('⇧');
-    if (event.metaKey)  modifiers.push('⌘');
-
-    // Bare modifier press (incl. each key of the hyper chord): preview, keep waiting.
-    if (MODIFIER_KEYS.has(event.key)) {
-      setTempHotkey(modifiers.join(' '));
-      return;
-    }
-
-    // Base key from the physical key (Shift-proof), require ≥1 modifier.
-    const key = codeToKey(event.code);
-    if (!key || modifiers.length === 0) {
-      setTempHotkey(modifiers.join(' '));
-      return;
-    }
-
-    const tauriHotkey = parseHotkeyFromDisplay([...modifiers, key].join(' '));
-    if (editingShortcut === 'capture') {
-      handleConfigChange({ capture_hotkey: tauriHotkey });
-    }
-    setEditingShortcut(null);
-    setTempHotkey('');
-  }, [editingShortcut, config]);
 
   useEffect(() => {
-    if (editingShortcut) {
-      window.addEventListener('keydown', handleKeyDown);
-      return () => window.removeEventListener('keydown', handleKeyDown);
-    }
-  }, [editingShortcut, handleKeyDown]);
+    if (!editingShortcut) return;
 
-  const handleCaptureArea = async () => {
-    setIsLoading(true);
+    const handleKeyDown = (event: KeyboardEvent) => {
+      event.preventDefault();
+      if (event.key === 'Escape') {
+        setEditingShortcut(false);
+        return;
+      }
+
+      const modifiers: string[] = [];
+      if (event.ctrlKey) modifiers.push('⌃');
+      if (event.altKey) modifiers.push('⌥');
+      if (event.shiftKey) modifiers.push('⇧');
+      if (event.metaKey) modifiers.push('⌘');
+
+      const key = MODIFIER_KEYS.has(event.key) ? null : codeToKey(event.code);
+      if (!key || !modifiers.length) {
+        setTempHotkey(modifiers.join(' '));
+        return;
+      }
+
+      const hotkey = parseHotkeyFromDisplay([...modifiers, key].join(' '));
+      setConfig(current => current ? { ...current, capture_hotkey: hotkey } : current);
+      setError(null);
+      setSaved(false);
+      setEditingShortcut(false);
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [editingShortcut]);
+
+  const capture = async (command: 'capture_screenshot' | 'capture_full_screen') => {
+    setCaptureInProgress(true);
+    setError(null);
     try {
-      await invoke('capture_screenshot');
-    } catch (err) {
-      console.error('Failed to capture screenshot:', err);
+      await invoke(command);
+    } catch (captureError) {
+      if (command === 'capture_full_screen' || captureError !== 'Screenshot capture was cancelled or failed') {
+        setError('Could not capture the screen.');
+      }
+      debugLog('Failed to capture screenshot:', captureError);
     } finally {
-      setIsLoading(false);
+      setCaptureInProgress(false);
     }
   };
 
-  const handleCaptureFull = async () => {
-    setIsLoading(true);
-    try {
-      await invoke('capture_full_screen');
-    } catch (err) {
-      console.error('Failed to capture full screen:', err);
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const handleHideWindow = async () => {
+  const hideWindow = async () => {
     try {
       await invoke('hide_window');
-    } catch (err) {
-      console.error('Failed to hide window:', err);
+    } catch (hideError) {
+      setError('Could not hide the window.');
+      debugLog('Failed to hide window:', hideError);
     }
   };
 
-  if (!config) {
-    return (
-      <div className="min-h-screen bg-background flex items-center justify-center">
-        <div className="text-muted-foreground">Loading...</div>
-      </div>
-    );
-  }
+  const selectedGradient = config ? getGradientPreset(config.default_gradient_id) : null;
+  const activeSection = sections.find(item => item.id === section);
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
-      <div className="max-w-2xl mx-auto px-6 py-8">
-        {/* Header */}
-        <header className="mb-12">
-          <div className="flex items-center gap-3 mb-2">
-            <div className="w-10 h-10 bg-accent rounded-md flex items-center justify-center">
-              <Camera className="w-5 h-5 text-accent-foreground" />
-            </div>
-            <div>
-              <h1 className="text-3xl font-semibold tracking-tight">Snipp</h1>
-              <p className="text-sm text-muted-foreground mt-1">Screenshot tool for macOS</p>
-            </div>
-          </div>
+    <div className="preferences">
+      <aside className="preferences-sidebar">
+        <div className="preferences-brand">
+          <span className="preferences-brand-icon"><Camera size={16} aria-hidden="true" /></span>
+          <span>Snipp</span>
+        </div>
+        <nav aria-label="Preferences">
+          {sections.map(({ id, label, icon: Icon }) => (
+            <button key={id} type="button" aria-current={section === id ? 'page' : undefined}
+              onClick={() => { setSection(id); setEditingShortcut(false); }}>
+              <Icon size={16} aria-hidden="true" />
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+        <button type="button" className="preferences-hide" onClick={hideWindow}>
+          <EyeOff size={16} aria-hidden="true" /> <span>Hide to menu bar</span>
+        </button>
+      </aside>
+
+      <main className="preferences-main" aria-labelledby="preferences-heading">
+        <header className="preferences-header">
+          <span>Preferences</span>
+          <ChevronRight size={13} aria-hidden="true" />
+          <h1 id="preferences-heading">{activeSection?.label}</h1>
         </header>
 
-        {/* Messages */}
-        {error && (
-          <div className="mb-6 p-4 bg-destructive/10 border border-destructive/20 rounded-md flex items-center gap-3">
-            <AlertCircle className="w-4 h-4 text-destructive flex-shrink-0" />
-            <span className="text-sm text-destructive">{error}</span>
-          </div>
-        )}
-        
-        {successMessage && (
-          <div className="mb-6 p-4 bg-accent/10 border border-accent/20 rounded-md flex items-center gap-3">
-            <Check className="w-4 h-4 text-accent flex-shrink-0" />
-            <span className="text-sm text-accent">{successMessage}</span>
-          </div>
-        )}
+        <div className="preferences-scroll">
+          {error && <p className="preferences-error" role="alert"><AlertCircle size={16} aria-hidden="true" />{error}</p>}
+          {!config && !error && <p role="status" className="preferences-description">Loading preferences...</p>}
+          {config && (
+            <fieldset className="preferences-settings" disabled={isSaving}>
+              {section === 'capture' && (
+                <>
+                  <section aria-labelledby="quick-capture-heading">
+                    <h2 id="quick-capture-heading">Quick capture</h2>
+                    <div className="preferences-actions">
+                      <button type="button" disabled={captureInProgress} onClick={() => capture('capture_screenshot')}>
+                        <span className="preferences-action-icon"><Scan size={19} aria-hidden="true" /></span>
+                        <span className="preferences-row-title">Capture area</span>
+                        <kbd>{formatHotkeyForDisplay(originalConfig?.capture_hotkey ?? config.capture_hotkey)}</kbd>
+                      </button>
+                      <button type="button" disabled={captureInProgress} onClick={() => capture('capture_full_screen')}>
+                        <span className="preferences-action-icon"><Monitor size={19} aria-hidden="true" /></span>
+                        <span className="preferences-row-title">Capture full screen</span>
+                      </button>
+                    </div>
+                  </section>
+                  <section aria-labelledby="clipboard-heading">
+                    <h2 id="clipboard-heading">Clipboard</h2>
+                    <div className="preferences-group">
+                      <Toggle label="Auto-copy after capture" description="Copy new screenshots to the clipboard."
+                        checked={config.auto_copy_after_capture}
+                        onChange={checked => updateDraft({ auto_copy_after_capture: checked })} />
+                      <Toggle label="Auto-copy after editing" description="Copy edited screenshots when you save them."
+                        checked={config.auto_copy_after_edit}
+                        onChange={checked => updateDraft({ auto_copy_after_edit: checked })} />
+                    </div>
+                  </section>
+                </>
+              )}
 
-        {/* Quick Actions Section */}
-        <section className="mb-12">
-          <h2 className="text-sm font-semibold uppercase tracking-widest text-muted-foreground mb-4">Quick Actions</h2>
-          
-          <div className="space-y-2">
-            <Button 
-              onClick={handleCaptureArea}
-              disabled={isLoading}
-              className="w-full justify-between px-4 py-6 h-auto rounded-md bg-accent text-accent-foreground hover:bg-accent/90"
-              size="lg"
-            >
-              <div className="flex items-center gap-3 text-left">
-                <Camera className="w-5 h-5 flex-shrink-0" />
-                <div>
-                  <div className="font-medium text-sm">Capture Area</div>
-                  <div className="text-xs opacity-75 mt-0.5">
-                    Drag to select
+              {section === 'backgrounds' && selectedGradient && (
+                <>
+                  <section aria-labelledby="default-gradient-heading">
+                    <h2 id="default-gradient-heading">Default gradient</h2>
+                    <div className="preferences-gradient-preview" style={{ backgroundImage: selectedGradient.value }} aria-hidden="true">
+                      <div className="preferences-preview-window">
+                        <div><i /><i /><i /></div>
+                        <Camera size={23} />
+                      </div>
+                    </div>
+                    <div className="preferences-preset-header">
+                      <span className="preferences-description">Used when you open a capture in the editor.</span>
+                      <span className="preferences-preset-name">{selectedGradient.label}</span>
+                    </div>
+                    <div className="preferences-swatches" role="radiogroup" aria-labelledby="default-gradient-heading">
+                      {gradientPresets.map(preset => (
+                        <label key={preset.id} title={preset.label}>
+                          <input type="radio" name="default-gradient" aria-label={preset.label}
+                            checked={preset.id === selectedGradient.id}
+                            onChange={() => updateDraft({ default_gradient_id: preset.id })} />
+                          <span style={{ backgroundImage: preset.value }} />
+                        </label>
+                      ))}
+                    </div>
+                  </section>
+                  <section aria-labelledby="automatic-heading">
+                    <h2 id="automatic-heading">New captures</h2>
+                    <div className="preferences-group">
+                      <Toggle label="Apply default background to captures"
+                        description="Include the gradient in previews, copies, saves, and drags."
+                        checked={config.auto_apply_capture_background}
+                        onChange={checked => updateDraft({ auto_apply_capture_background: checked })} />
+                    </div>
+                  </section>
+                </>
+              )}
+
+              {section === 'shortcuts' && (
+                <section aria-labelledby="global-shortcuts-heading">
+                  <h2 id="global-shortcuts-heading">Global shortcuts</h2>
+                  <div className="preferences-group">
+                    <SettingRow title="Capture area" description="Start an area selection from any app.">
+                      {editingShortcut ? (
+                        <span className="preferences-shortcut-recording">
+                          <kbd role="status">{tempHotkey || 'Press keys...'}</kbd>
+                          <button type="button" className="preferences-button" aria-label="Cancel shortcut recording"
+                            onClick={() => setEditingShortcut(false)}><X size={14} /></button>
+                        </span>
+                      ) : (
+                        <button type="button" className="preferences-button"
+                          aria-label={`Edit capture shortcut (${formatHotkeyForDisplay(config.capture_hotkey)})`}
+                          onClick={() => { setTempHotkey(''); setEditingShortcut(true); }}>
+                          <kbd>{formatHotkeyForDisplay(config.capture_hotkey)}</kbd>
+                        </button>
+                      )}
+                    </SettingRow>
                   </div>
-                </div>
-              </div>
-              <kbd className="text-xs font-mono opacity-75">
-                {formatHotkeyForDisplay(config.capture_hotkey)}
-              </kbd>
-            </Button>
+                </section>
+              )}
 
-            <Button 
-              onClick={handleCaptureFull}
-              disabled={isLoading}
-              className="w-full justify-between px-4 py-6 h-auto rounded-md border border-border hover:bg-muted bg-transparent"
-              variant="outline"
-              size="lg"
-            >
-              <div className="flex items-center gap-3 text-left">
-                <Maximize className="w-5 h-5 flex-shrink-0" />
-                <div>
-                  <div className="font-medium text-sm">Capture Full Screen</div>
-                  <div className="text-xs text-muted-foreground mt-0.5">
-                    Entire screen
+              {section === 'storage' && (
+                <section aria-labelledby="output-heading">
+                  <h2 id="output-heading">Screenshot files</h2>
+                  <div className="preferences-group">
+                    <SettingRow title="Save location" description={config.default_save_location}>
+                      <button type="button" className="preferences-button" onClick={browse}>
+                        <Folder size={14} aria-hidden="true" /> Browse
+                      </button>
+                    </SettingRow>
                   </div>
-                </div>
-              </div>
-            </Button>
-
-            <Button 
-              onClick={handleHideWindow}
-              className="w-full justify-between px-4 py-6 h-auto rounded-md border border-border hover:bg-muted bg-transparent"
-              variant="outline"
-              size="lg"
-            >
-              <div className="flex items-center gap-3 text-left">
-                <EyeOff className="w-5 h-5 flex-shrink-0" />
-                <div>
-                  <div className="font-medium text-sm">Hide to Menubar</div>
-                  <div className="text-xs text-muted-foreground mt-0.5">
-                    Keep running in background
-                  </div>
-                </div>
-              </div>
-            </Button>
-          </div>
-        </section>
-
-        {/* Configuration Section */}
-        <section className="mb-12">
-          <h2 className="text-sm font-semibold uppercase tracking-widest text-muted-foreground mb-4">Settings</h2>
-
-          {/* Save Location */}
-          <div className="mb-8">
-            <label className="text-sm font-medium block mb-3">Save Location</label>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={config.default_save_location}
-                readOnly
-                className="flex-1 h-10 px-3 bg-muted border border-border rounded-md text-sm"
-              />
-              <Button 
-                variant="outline" 
-                size="sm"
-                onClick={handleBrowseLocation}
-                className="rounded-md bg-transparent"
-              >
-                <Folder className="w-4 h-4 mr-2" />
-                Browse
-              </Button>
-            </div>
-          </div>
-
-          {/* Hotkeys */}
-          <div className="mb-8">
-            <label className="text-sm font-medium block mb-3 flex items-center gap-2">
-              <Keyboard className="w-4 h-4" />
-              Global Hotkeys
-            </label>
-            
-            <div className="space-y-2">
-              {/* Capture Hotkey */}
-              <div className="flex items-center justify-between p-4 border border-border rounded-md hover:bg-muted/50 transition-colors">
-                <span className="text-sm">Capture Screenshot</span>
-                {editingShortcut === 'capture' ? (
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm text-accent animate-pulse font-mono">
-                      {tempHotkey || 'Press keys...'}
-                    </span>
-                    <Button 
-                      variant="ghost" 
-                      size="sm"
-                      onClick={cancelEditingShortcut}
-                      className="h-6 w-6 p-0"
-                    >
-                      <X className="w-4 h-4" />
-                    </Button>
-                  </div>
-                ) : (
-                  <Button 
-                    variant="ghost" 
-                    size="sm"
-                    onClick={() => startEditingShortcut('capture')}
-                    className="font-mono text-sm h-8 px-2"
-                  >
-                    {formatHotkeyForDisplay(config.capture_hotkey)}
-                    <Edit3 className="w-3 h-3 ml-2" />
-                  </Button>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Auto-copy Options */}
-          <div className="space-y-2">
-            <label className="flex items-center gap-3 p-4 border border-border rounded-md cursor-pointer hover:bg-muted/50 transition-colors">
-              <input
-                type="checkbox"
-                checked={config.auto_copy_after_capture}
-                onChange={(e) => handleConfigChange({ auto_copy_after_capture: e.target.checked })}
-                className="w-4 h-4 accent-accent"
-              />
-              <div className="flex-1">
-                <div className="text-sm font-medium">Auto-copy after capture</div>
-                <div className="text-xs text-muted-foreground mt-1">
-                  Automatically copy to clipboard
-                </div>
-              </div>
-            </label>
-
-            <label className="flex items-center gap-3 p-4 border border-border rounded-md cursor-pointer hover:bg-muted/50 transition-colors">
-              <input
-                type="checkbox"
-                checked={config.auto_copy_after_edit}
-                onChange={(e) => handleConfigChange({ auto_copy_after_edit: e.target.checked })}
-                className="w-4 h-4 accent-accent"
-              />
-              <div className="flex-1">
-                <div className="text-sm font-medium">Auto-copy after editing</div>
-                <div className="text-xs text-muted-foreground mt-1">
-                  Copy edited screenshots automatically
-                </div>
-              </div>
-            </label>
-          </div>
-
-          {/* Save Button */}
-          {hasChanges && (
-            <div className="mt-8 flex gap-3">
-              <Button 
-                variant="outline" 
-                className="flex-1 rounded-md bg-transparent"
-                onClick={() => {
-                  setConfig(originalConfig);
-                  setHasChanges(false);
-                }}
-              >
-                Reset
-              </Button>
-              <Button 
-                className="flex-1 rounded-md bg-accent text-accent-foreground hover:bg-accent/90"
-                onClick={handleSave}
-                disabled={isSaving}
-              >
-                {isSaving ? 'Saving...' : 'Save Changes'}
-              </Button>
-            </div>
+                </section>
+              )}
+            </fieldset>
           )}
-        </section>
+        </div>
 
-        {/* Footer */}
-        <footer className="pt-8 border-t border-border text-center">
-          <p className="text-xs text-muted-foreground mb-4">
-            Snipp runs in the menubar. Click the icon anytime to access.
-          </p>
-          <div className="flex items-center justify-center gap-6 text-xs">
-            <a 
-              href="https://github.com/codehakase/snipp/issues/new?template=feature_request.md"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-muted-foreground hover:text-foreground transition-colors"
-            >
-              Suggest Feature
-            </a>
-            <a 
-              href="https://github.com/codehakase/snipp/issues/new?template=bug_report.md"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-muted-foreground hover:text-foreground transition-colors"
-            >
-              Report Bug
-            </a>
+        <footer className="preferences-footer">
+          <div className="preferences-support">
+            <a href="https://github.com/codehakase/snipp/issues/new?template=feature_request.md" target="_blank" rel="noopener noreferrer">Suggest a feature</a>
+            <a href="https://github.com/codehakase/snipp/issues/new?template=bug_report.md" target="_blank" rel="noopener noreferrer">Report a bug</a>
           </div>
+          {hasChanges ? (
+            <div className="preferences-save">
+              <button type="button" className="preferences-button" disabled={isSaving}
+                onClick={() => { setConfig(originalConfig); setError(null); setEditingShortcut(false); }}>Reset</button>
+              <button type="button" className="preferences-button preferences-primary" disabled={isSaving || editingShortcut}
+                onClick={save}>{isSaving ? 'Saving...' : 'Save changes'}</button>
+            </div>
+          ) : saved && <span className="preferences-saved" role="status"><Check size={14} /> Changes saved</span>}
         </footer>
-      </div>
+      </main>
     </div>
   );
 }

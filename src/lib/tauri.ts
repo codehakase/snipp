@@ -3,11 +3,11 @@ import type { TauriCommand, TauriEvent } from '@/types';
 export const invoke = async <T extends keyof TauriCommand>(
   command: T,
   args?: Parameters<TauriCommand[T]>[0]
-): Promise<ReturnType<TauriCommand[T]>> => {
+): Promise<Awaited<ReturnType<TauriCommand[T]>>> => {
   if (!window.__TAURI__?.core) {
     throw new Error('Tauri API not available');
   }
-  return window.__TAURI__.core.invoke(command, args);
+  return await window.__TAURI__.core.invoke(command, args);
 };
 
 export const listen = async <T extends keyof TauriEvent>(

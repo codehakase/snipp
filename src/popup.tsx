@@ -4,7 +4,7 @@ import { ChevronDown, ChevronUp, Layers3 } from 'lucide-react'
 import { ScreenshotPreview } from '@/components/ScreenshotPreview'
 import { useScreenshot } from '@/hooks/useScreenshot'
 import { invoke } from '@/lib/tauri'
-import { cn } from '@/lib/utils'
+import { cn, debugLog } from '@/lib/utils'
 import type { ScreenshotData } from '@/types'
 import '@/styles.css'
 
@@ -63,26 +63,27 @@ function PopupApp() {
     }
 
     let cancelled = false;
-    let filePrepared = false;
+    let preparedPath: string | undefined;
+    const cleanup = (path: string) => {
+      invoke('cleanup_drag_file', { path }).catch(error => debugLog('Failed to clean up drag file:', error));
+    };
     const prepare = async () => {
       try {
         const path = await invoke('prepare_drag_file', { timestamp: currentScreenshot.timestamp });
         if (cancelled) {
-          invoke('cleanup_drag_file', { timestamp: currentScreenshot.timestamp }).catch(() => {});
+          cleanup(path);
           return;
         }
-        filePrepared = true;
+        preparedPath = path;
         setDragFile({ timestamp: currentScreenshot.timestamp, path });
       } catch (prepareError) {
-        console.error('Failed to prepare drag file:', prepareError);
+        if (!cancelled) debugLog('Failed to prepare drag file:', prepareError);
       }
     };
     prepare();
     return () => {
       cancelled = true;
-      if (filePrepared) {
-        invoke('cleanup_drag_file', { timestamp: currentScreenshot.timestamp }).catch(() => {});
-      }
+      if (preparedPath) cleanup(preparedPath);
     };
   }, [currentScreenshot, isBatchRunning]);
 

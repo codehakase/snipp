@@ -1,5 +1,6 @@
+use crate::screenshot_background::{default_gradient_id, is_gradient_preset};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -7,6 +8,14 @@ pub struct AppConfig {
     pub capture_hotkey: String,
     pub auto_copy_after_capture: bool,
     pub auto_copy_after_edit: bool,
+    #[serde(default = "default_gradient_setting")]
+    pub default_gradient_id: String,
+    #[serde(default)]
+    pub auto_apply_capture_background: bool,
+}
+
+fn default_gradient_setting() -> String {
+    default_gradient_id().to_owned()
 }
 
 impl Default for AppConfig {
@@ -17,6 +26,8 @@ impl Default for AppConfig {
             capture_hotkey: "Ctrl+Shift+S".to_string(),
             auto_copy_after_capture: true,
             auto_copy_after_edit: false,
+            default_gradient_id: default_gradient_setting(),
+            auto_apply_capture_background: false,
         }
     }
 }
@@ -25,31 +36,38 @@ impl AppConfig {
     pub fn load() -> Result<Self, Box<dyn std::error::Error>> {
         let config_path = Self::get_config_path()?;
         log::debug!("config path: {}", config_path.to_string_lossy());
+        Self::load_from_path(&config_path)
+    }
 
+    fn load_from_path(config_path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         if config_path.exists() {
-            let contents = std::fs::read_to_string(&config_path)?;
+            let contents = std::fs::read_to_string(config_path)?;
             let mut config: AppConfig = serde_json::from_str(&contents)?;
             if config.normalize_hotkeys() {
-                config.save()?;
+                config.save_to_path(config_path)?;
             }
+            // Use the fallback until the user next saves their preferences.
+            config.normalize_gradient();
             Ok(config)
         } else {
             let mut config = AppConfig::default();
             config.normalize_hotkeys();
-            config.save()?;
+            config.save_to_path(config_path)?;
             Ok(config)
         }
     }
 
     pub fn save(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let config_path = Self::get_config_path()?;
+        self.save_to_path(&Self::get_config_path()?)
+    }
 
+    fn save_to_path(&self, config_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(parent) = config_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
         let contents = serde_json::to_string_pretty(self)?;
-        std::fs::write(&config_path, contents)?;
+        std::fs::write(config_path, contents)?;
         Ok(())
     }
 
@@ -68,6 +86,12 @@ impl AppConfig {
         self.capture_hotkey = normalized_capture;
 
         changed
+    }
+
+    fn normalize_gradient(&mut self) {
+        if !is_gradient_preset(&self.default_gradient_id) {
+            self.default_gradient_id = default_gradient_setting();
+        }
     }
 }
 
@@ -147,7 +171,10 @@ fn normalize_key_name(part: &str) -> String {
 }
 
 fn is_modifier(value: &str) -> bool {
-    matches!(value, "CommandOrControl" | "Super" | "Shift" | "Alt" | "Ctrl")
+    matches!(
+        value,
+        "CommandOrControl" | "Super" | "Shift" | "Alt" | "Ctrl"
+    )
 }
 
 pub struct ConfigManager {
@@ -169,9 +196,12 @@ impl ConfigManager {
         new_config: AppConfig,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut normalized_config = new_config;
+        if !is_gradient_preset(&normalized_config.default_gradient_id) {
+            return Err("Unknown default gradient preset".into());
+        }
         normalized_config.normalize_hotkeys();
+        normalized_config.save()?;
         self.config = normalized_config;
-        self.config.save()?;
         Ok(())
     }
 }
@@ -191,6 +221,8 @@ mod tests {
         assert_eq!(config.capture_hotkey, "Ctrl+Shift+S");
         assert_eq!(config.auto_copy_after_capture, true);
         assert_eq!(config.auto_copy_after_edit, false);
+        assert_eq!(config.default_gradient_id, default_gradient_id());
+        assert!(!config.auto_apply_capture_background);
 
         match original_home {
             Some(home) => std::env::set_var("HOME", home),
@@ -205,6 +237,8 @@ mod tests {
             capture_hotkey: "Ctrl+S".to_string(),
             auto_copy_after_capture: true,
             auto_copy_after_edit: true,
+            default_gradient_id: "blue-cyan".to_string(),
+            auto_apply_capture_background: true,
         };
 
         let json = serde_json::to_string(&config).expect("Failed to serialize");
@@ -223,6 +257,64 @@ mod tests {
             config.auto_copy_after_edit,
             deserialized.auto_copy_after_edit
         );
+        assert_eq!(deserialized.default_gradient_id, "blue-cyan");
+        assert!(deserialized.auto_apply_capture_background);
+    }
+
+    #[test]
+    fn legacy_config_defaults_keep_existing_settings() {
+        let config: AppConfig = serde_json::from_str(
+            r#"{
+            "default_save_location": "/custom/screenshots",
+            "capture_hotkey": "Ctrl+Alt+G",
+            "auto_copy_after_capture": false,
+            "auto_copy_after_edit": true
+        }"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.default_save_location, "/custom/screenshots");
+        assert_eq!(config.capture_hotkey, "Ctrl+Alt+G");
+        assert!(!config.auto_copy_after_capture);
+        assert!(config.auto_copy_after_edit);
+        assert_eq!(config.default_gradient_id, default_gradient_id());
+        assert!(!config.auto_apply_capture_background);
+    }
+
+    #[test]
+    fn unknown_saved_gradient_falls_back_and_invalid_updates_are_rejected() {
+        let mut config = AppConfig {
+            default_gradient_id: "missing".to_owned(),
+            auto_apply_capture_background: true,
+            ..AppConfig::default()
+        };
+        let mut manager = ConfigManager {
+            config: AppConfig::default(),
+        };
+        assert!(manager.update_config(config.clone()).is_err());
+        assert!(!manager.get_config().auto_apply_capture_background);
+
+        config.normalize_gradient();
+        assert_eq!(config.default_gradient_id, default_gradient_id());
+        assert!(config.auto_apply_capture_background);
+    }
+
+    #[test]
+    fn unknown_gradient_falls_back_without_rewriting_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = AppConfig {
+            default_gradient_id: "missing".to_owned(),
+            auto_apply_capture_background: true,
+            ..AppConfig::default()
+        };
+        config.save_to_path(&path).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+
+        let loaded = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(loaded.default_gradient_id, default_gradient_id());
+        assert!(loaded.auto_apply_capture_background);
+        assert_eq!(std::fs::read(path).unwrap(), saved);
     }
 
     #[test]
@@ -252,6 +344,7 @@ mod tests {
             capture_hotkey: "Alt+S".to_string(),
             auto_copy_after_capture: false,
             auto_copy_after_edit: false,
+            ..AppConfig::default()
         };
 
         manager.config = new_config.clone();

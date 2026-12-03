@@ -9,30 +9,82 @@ use base64::prelude::*;
 use chrono::{Local, TimeZone};
 
 
-type ScreenshotCache = Mutex<HashMap<String, Vec<u8>>>;
+type ScreenshotCache = Mutex<HashMap<String, Arc<CachedCapture>>>;
 static SCREENSHOT_CACHE: std::sync::OnceLock<ScreenshotCache> = std::sync::OnceLock::new();
+static LAST_CAPTURE_TIMESTAMP: Mutex<u64> = Mutex::new(0);
+static CAPTURE_PUBLICATION: tokio::sync::Mutex<CapturePublication> =
+    tokio::sync::Mutex::const_new(CapturePublication { last_auto_copy: 0 });
 const MAX_CACHE_ENTRIES: usize = 50;
 
-/// Inserts a capture; when full, first evicts the oldest entry (smallest
-/// timestamp key). Returns the evicted timestamp so the popup can drop it too.
-fn insert_with_fifo_eviction(
-    cache: &mut HashMap<String, Vec<u8>>,
-    key: String,
-    data: Vec<u8>,
-) -> Option<u64> {
-    let mut evicted = None;
-    if cache.len() >= MAX_CACHE_ENTRIES {
-        if let Some(oldest_key) = cache
-            .keys()
-            .min_by_key(|k| k.parse::<u64>().unwrap_or(u64::MAX))
-            .cloned()
-        {
-            cache.remove(&oldest_key);
-            evicted = oldest_key.parse::<u64>().ok();
+struct CapturePublication {
+    last_auto_copy: u64,
+}
+
+impl CapturePublication {
+    fn auto_copy_if_newer(
+        &mut self,
+        timestamp: u64,
+        write: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if timestamp > self.last_auto_copy {
+            write()?;
+            self.last_auto_copy = timestamp;
         }
+        Ok(())
     }
+}
+
+struct StyledCapture {
+    png: Vec<u8>,
+    gradient_id: String,
+}
+
+struct CachedCapture {
+    original_png: Vec<u8>,
+    styled: Option<StyledCapture>,
+}
+
+impl CachedCapture {
+    fn output_png(&self) -> &[u8] {
+        self.styled
+            .as_ref()
+            .map_or(self.original_png.as_slice(), |styled| styled.png.as_slice())
+    }
+
+    fn editor_gradient<'a>(&'a self, default: &'a str) -> &'a str {
+        self.styled
+            .as_ref()
+            .map_or(default, |styled| styled.gradient_id.as_str())
+    }
+}
+
+fn pending_capture(key: &str) -> Result<Arc<CachedCapture>, String> {
+    SCREENSHOT_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .map_err(|error| format!("Failed to read screenshot cache: {error}"))?
+        .get(key)
+        .cloned()
+        .ok_or_else(|| "Screenshot data not found in memory cache".into())
+}
+
+/// Keeps the newest captures by timestamp, even when processing finishes out of order.
+/// Returns the evicted timestamp so the popup can drop it too.
+fn insert_with_fifo_eviction(
+    cache: &mut HashMap<String, Arc<CachedCapture>>,
+    key: String,
+    data: Arc<CachedCapture>,
+) -> Option<u64> {
     cache.insert(key, data);
-    evicted
+    if cache.len() <= MAX_CACHE_ENTRIES {
+        return None;
+    }
+    let oldest_key = cache
+        .keys()
+        .min_by_key(|k| k.parse::<u64>().unwrap_or(u64::MAX))?
+        .clone();
+    cache.remove(&oldest_key);
+    oldest_key.parse().ok()
 }
 
 /// True while the capture shelf holds captures the user has not handled.
@@ -45,6 +97,7 @@ pub(crate) fn has_pending_captures() -> bool {
 
 mod config;
 mod history;
+mod screenshot_background;
 mod stats;
 mod thumbnail;
 mod tray;
@@ -80,6 +133,29 @@ fn build_screenshot_filename(timestamp: u64, suffix: Option<&str>) -> String {
     }
 }
 
+fn next_capture_timestamp() -> Result<u64, String> {
+    let mut previous = LAST_CAPTURE_TIMESTAMP
+        .lock()
+        .map_err(|error| format!("Failed to allocate capture timestamp: {error}"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default();
+    *previous = now.max(previous.saturating_add(1));
+    Ok(*previous)
+}
+
+fn private_temp_dir(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 /// Appends ` (n)` when the path is taken, so same-named captures don't overwrite.
 fn resolve_unique_path(path: PathBuf) -> PathBuf {
     if !path.exists() {
@@ -109,21 +185,13 @@ fn resolve_unique_path(path: PathBuf) -> PathBuf {
 }
 
 #[tauri::command]
-async fn capture_screenshot(
-    app_handle: AppHandle,
-    config_state: State<'_, ConfigState>,
-) -> Result<ScreenshotData, String> {
-    let auto_copy = config_state.lock().unwrap().get_config().auto_copy_after_capture;
-    capture(app_handle, true, auto_copy).await
+async fn capture_screenshot(app_handle: AppHandle) -> Result<ScreenshotData, String> {
+    capture(app_handle, true).await
 }
 
 #[tauri::command]
-async fn capture_full_screen(
-    app_handle: AppHandle,
-    config_state: State<'_, ConfigState>,
-) -> Result<ScreenshotData, String> {
-    let auto_copy = config_state.lock().unwrap().get_config().auto_copy_after_capture;
-    capture(app_handle, false, auto_copy).await
+async fn capture_full_screen(app_handle: AppHandle) -> Result<ScreenshotData, String> {
+    capture(app_handle, false).await
 }
 
 /// Captures the screen (interactive area selection when `interactive`, else full
@@ -131,61 +199,136 @@ async fn capture_full_screen(
 async fn capture(
     app_handle: AppHandle,
     interactive: bool,
-    auto_copy: bool,
 ) -> Result<ScreenshotData, String> {
+    let (auto_copy, gradient_id) = {
+        let config_state = app_handle.state::<ConfigState>();
+        let config = config_state
+            .lock()
+            .map_err(|error| format!("Failed to read capture settings: {error}"))?;
+        let config = config.get_config();
+        let gradient_id = config
+            .auto_apply_capture_background
+            .then(|| config.default_gradient_id.clone());
+        (config.auto_copy_after_capture, gradient_id)
+    };
     log::debug!("Starting screen capture (interactive={}, auto_copy={})...", interactive, auto_copy);
 
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or_default();
+    let directory = private_temp_dir("snipp-capture-")
+        .map_err(|error| format!("Failed to create capture temp directory: {error}"))?;
+    let temp_path = directory.path().join("capture.png");
 
-    let filename = build_screenshot_filename(timestamp, None);
-
-    let prefix = if interactive { "snipp_capture" } else { "snipp_fullscreen" };
-    let temp_path = std::env::temp_dir().join(format!("{}_{}.png", prefix, timestamp));
-    let temp_path_str = temp_path.to_string_lossy().to_string();
-
-    let mut args = vec!["-t", "png", temp_path_str.as_str()];
+    let mut command = app_handle.shell().command("screencapture");
     if interactive {
-        args.insert(0, "-i");
+        command = command.arg("-i");
     }
 
-    let shell = app_handle.shell();
-    let output = shell
-        .command("screencapture")
-        .args(args)
+    let output = command
+        .args(["-t", "png"])
+        .arg(&temp_path)
         .output()
         .await
         .map_err(|e| format!("Failed to execute screencapture: {}", e))?;
 
     if !output.status.success() {
-        let _ = std::fs::remove_file(&temp_path);
         return Err("Screenshot capture was cancelled or failed".to_string());
     }
 
-    let image_data = std::fs::read(&temp_path)
-        .map_err(|e| format!("Failed to read captured screenshot: {}", e))?;
+    let timestamp = next_capture_timestamp()?;
+    let filename = build_screenshot_filename(timestamp, None);
+    let prepared = tokio::task::spawn_blocking(move || {
+        let original_png = std::fs::read(temp_path)
+            .map_err(|error| format!("Failed to read captured screenshot: {error}"));
+        drop(directory);
+        prepare_capture(original_png?, gradient_id, auto_copy)
+    })
+    .await
+    .map_err(|error| format!("Screenshot processing task failed: {error}"))??;
+    let screenshot_data = ScreenshotData {
+        base64_image: prepared.base64_image,
+        filename,
+        timestamp,
+        file_path: None,
+    };
 
-    let _ = std::fs::remove_file(&temp_path);
+    publish_capture(
+        &app_handle,
+        &screenshot_data,
+        prepared.capture,
+        prepared.clipboard_image,
+    )
+    .await?;
+    record_successful_capture(&app_handle).await;
 
-    if image_data.is_empty() {
-        return Err("No image data captured".to_string());
+    Ok(screenshot_data)
+}
+
+struct PreparedCapture {
+    capture: CachedCapture,
+    base64_image: String,
+    clipboard_image: Option<tauri::image::Image<'static>>,
+}
+
+fn prepare_capture(
+    original_png: Vec<u8>,
+    gradient_id: Option<String>,
+    auto_copy: bool,
+) -> Result<PreparedCapture, String> {
+    if original_png.is_empty() {
+        return Err("No image data captured".into());
     }
+    log::debug!("Captured {} bytes of image data", original_png.len());
 
-    log::debug!("Captured {} bytes of image data", image_data.len());
+    let styled = gradient_id.and_then(|gradient_id| {
+        match screenshot_background::apply_gradient(&original_png, &gradient_id) {
+            Ok(png) => Some(StyledCapture { png, gradient_id }),
+            Err(error) => {
+                log::warn!("Using original screenshot after background rendering failed: {error}");
+                None
+            }
+        }
+    });
+    let capture = CachedCapture { original_png, styled };
+    let base64_image = BASE64_STANDARD.encode(capture.output_png());
+    let clipboard_image = if auto_copy {
+        match decode_clipboard_image(capture.output_png()) {
+            Ok(image) => Some(image),
+            Err(error) => {
+                log::error!("Auto-copy failed: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Ok(PreparedCapture {
+        capture,
+        base64_image,
+        clipboard_image,
+    })
+}
 
-    let base64_image = base64::prelude::BASE64_STANDARD.encode(&image_data);
-
-    let cache_key = timestamp.to_string();
+async fn publish_capture(
+    app_handle: &AppHandle,
+    screenshot: &ScreenshotData,
+    capture: CachedCapture,
+    clipboard_image: Option<tauri::image::Image<'static>>,
+) -> Result<(), String> {
+    // Keep cache changes, their shelf events, and auto-copy in the same order.
+    // Image processing is complete before a capture takes this lock.
+    let mut publication = CAPTURE_PUBLICATION.lock().await;
+    let timestamp = screenshot.timestamp;
     let cache = SCREENSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let evicted = {
-        let mut cache_guard = cache.lock().unwrap();
-        let evicted =
-            insert_with_fifo_eviction(&mut cache_guard, cache_key.clone(), image_data.clone());
-        log::debug!("Stored image in memory cache with key: {}", cache_key);
-        evicted
+        let mut cache_guard = cache
+            .lock()
+            .map_err(|error| format!("Failed to cache screenshot: {error}"))?;
+        insert_with_fifo_eviction(&mut cache_guard, timestamp.to_string(), Arc::new(capture))
     };
+
+    if evicted == Some(timestamp) {
+        log::debug!("Skipping shelf preview for expired capture: {timestamp}");
+        return Ok(());
+    }
 
     // Keep the popup's shelf in step with the cache, so it never lists a
     // capture whose bytes are gone.
@@ -201,25 +344,17 @@ async fn capture(
         }
     }
 
-    if auto_copy {
-        if let Err(e) = write_png_bytes_to_clipboard(&app_handle, &image_data) {
-            log::error!("Auto-copy failed: {}", e);
-        } else {
+    if let Some(image) = clipboard_image {
+        if let Err(error) = publication.auto_copy_if_newer(timestamp, || {
+            write_clipboard_image(app_handle, &image)?;
             log::debug!("Auto-copied screenshot to clipboard after capture");
+            Ok(())
+        }) {
+            log::error!("Auto-copy failed: {error}");
         }
     }
 
-    let screenshot_data = ScreenshotData {
-        base64_image,
-        filename,
-        timestamp,
-        file_path: None,
-    };
-
-    show_popup_window(&app_handle, &screenshot_data).await?;
-    record_successful_capture(&app_handle).await;
-
-    Ok(screenshot_data)
+    show_popup_window(app_handle, screenshot).await
 }
 
 async fn record_successful_capture(app_handle: &AppHandle) {
@@ -318,18 +453,22 @@ async fn show_popup_window(app_handle: &AppHandle, screenshot_data: &ScreenshotD
 }
 
 fn write_png_bytes_to_clipboard(app_handle: &AppHandle, png_bytes: &[u8]) -> Result<(), String> {
+    write_clipboard_image(app_handle, &decode_clipboard_image(png_bytes)?)
+}
+
+fn decode_clipboard_image(png_bytes: &[u8]) -> Result<tauri::image::Image<'static>, String> {
     let decoded = image::load_from_memory(png_bytes)
         .map_err(|e| format!("Failed to decode image data: {}", e))?;
-    let rgba = decoded.to_rgba8();
+    let rgba = decoded.into_rgba8();
     let (width, height) = rgba.dimensions();
-    let clipboard_image = tauri::image::Image::new_owned(rgba.into_raw(), width, height);
+    Ok(tauri::image::Image::new_owned(rgba.into_raw(), width, height))
+}
 
+fn write_clipboard_image(app_handle: &AppHandle, image: &tauri::image::Image<'_>) -> Result<(), String> {
     app_handle
         .clipboard()
-        .write_image(&clipboard_image)
-        .map_err(|e| format!("Failed to write image to clipboard: {}", e))?;
-
-    Ok(())
+        .write_image(image)
+        .map_err(|error| format!("Failed to write image to clipboard: {error}"))
 }
 
 
@@ -341,15 +480,11 @@ async fn copy_to_clipboard(
     log::debug!("Copying screenshot to clipboard from memory cache: {}", timestamp);
     
     let cache_key = timestamp.to_string();
-    let image_data = {
-        let cache = SCREENSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let cache_guard = cache.lock().unwrap();
-        cache_guard.get(&cache_key).cloned()
-    };
-    
-    let image_data = image_data.ok_or("Screenshot data not found in memory cache")?;
-
-    write_png_bytes_to_clipboard(&app_handle, &image_data)?;
+    let capture = pending_capture(&cache_key)?;
+    let image = tokio::task::spawn_blocking(move || decode_clipboard_image(capture.output_png()))
+        .await
+        .map_err(|error| format!("Clipboard image task failed: {error}"))??;
+    write_clipboard_image(&app_handle, &image)?;
     log::debug!("Successfully copied screenshot to clipboard");
 
     // Copying finishes a capture, like saving: drop it from the shelf cache.
@@ -376,13 +511,7 @@ async fn save_to_disk(
     };
     
     let cache_key = timestamp.to_string();
-    let image_data = {
-        let cache = SCREENSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let cache_guard = cache.lock().unwrap();
-        cache_guard.get(&cache_key).cloned()
-    };
-    
-    let image_data = image_data.ok_or("Screenshot data not found in memory cache")?;
+    let capture = pending_capture(&cache_key)?;
     
     let filename = build_screenshot_filename(timestamp, None);
     let file_path = resolve_unique_path(PathBuf::from(&save_location).join(&filename));
@@ -392,7 +521,7 @@ async fn save_to_disk(
             .map_err(|e| format!("Failed to create save directory: {}", e))?;
     }
     
-    std::fs::write(&file_path, &image_data)
+    std::fs::write(&file_path, capture.output_png())
         .map_err(|e| format!("Failed to save file: {}", e))?;
     
     let file_path_str = file_path.to_string_lossy().to_string();
@@ -632,18 +761,21 @@ async fn close_recent_window(app_handle: AppHandle) -> Result<(), String> {
 async fn open_editor_window(
     app_handle: AppHandle,
     timestamp: u64,
+    config_state: State<'_, ConfigState>,
 ) -> Result<(), String> {
     log::debug!("Opening editor window for screenshot: {}", timestamp);
 
-    let cache_key = timestamp.to_string();
-    let image_data = {
-        let cache = SCREENSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let cache_guard = cache.lock().unwrap();
-        cache_guard.get(&cache_key).cloned()
+    let capture = pending_capture(&timestamp.to_string())?;
+    let gradient_id = {
+        let config = config_state
+            .lock()
+            .map_err(|error| format!("Failed to read editor settings: {error}"))?;
+        capture.editor_gradient(&config.get_config().default_gradient_id).to_owned()
     };
-
-    let image_data = image_data.ok_or("Screenshot data not found in memory cache")?;
-    let base64_image = base64::prelude::BASE64_STANDARD.encode(&image_data);
+    let base64_image =
+        tokio::task::spawn_blocking(move || BASE64_STANDARD.encode(&capture.original_png))
+            .await
+            .map_err(|error| format!("Editor image encoding task failed: {error}"))?;
 
     if let Some(existing_editor) = app_handle.get_webview_window("editor") {
         existing_editor.close().map_err(|e| format!("Failed to close existing editor: {}", e))?;
@@ -691,6 +823,7 @@ async fn open_editor_window(
 
     let editor_data = serde_json::json!({
         "base64_image": base64_image,
+        "gradient_id": gradient_id,
         "timestamp": timestamp,
     });
 
@@ -793,31 +926,55 @@ async fn copy_edited_screenshot(
 }
 
 #[tauri::command]
-async fn prepare_drag_file(timestamp: u64) -> Result<String, String> {
-    let cache_key = timestamp.to_string();
-    let image_data = {
-        let cache = SCREENSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let cache_guard = cache.lock().map_err(|e| format!("Cache lock error: {}", e))?;
-        cache_guard.get(&cache_key).cloned()
-    };
-
-    let image_data = image_data.ok_or("Screenshot data not found in memory cache")?;
-
-    let temp_path = std::env::temp_dir().join(build_screenshot_filename(timestamp, None));
-
-    std::fs::write(&temp_path, &image_data)
-        .map_err(|e| format!("Failed to write drag temp file: {}", e))?;
-
-    Ok(temp_path.to_string_lossy().to_string())
+async fn prepare_drag_file(app_handle: AppHandle, timestamp: u64) -> Result<String, String> {
+    let capture = pending_capture(&timestamp.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        app_handle.state::<DragFiles>().prepare(timestamp, &capture)
+    })
+    .await
+    .map_err(|error| format!("Drag file preparation task failed: {error}"))?
 }
 
 #[tauri::command]
-async fn cleanup_drag_file(timestamp: u64) -> Result<(), String> {
-    let temp_path = std::env::temp_dir().join(build_screenshot_filename(timestamp, None));
-    if temp_path.exists() {
-        let _ = std::fs::remove_file(&temp_path);
+async fn cleanup_drag_file(app_handle: AppHandle, path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || app_handle.state::<DragFiles>().cleanup(&path))
+        .await
+        .map_err(|error| format!("Drag file cleanup task failed: {error}"))?
+}
+
+#[derive(Default)]
+struct DragFiles(Mutex<HashMap<String, tempfile::TempDir>>);
+
+impl DragFiles {
+    fn prepare(&self, timestamp: u64, capture: &CachedCapture) -> Result<String, String> {
+        let directory = private_temp_dir("snipp-drag-")
+            .map_err(|error| format!("Failed to create drag temp directory: {error}"))?;
+        let path = directory.path().join(build_screenshot_filename(timestamp, None));
+        let key = path
+            .to_str()
+            .ok_or("Drag temp path is not valid UTF-8")?
+            .to_owned();
+        std::fs::write(&path, capture.output_png())
+            .map_err(|error| format!("Failed to write drag temp file: {error}"))?;
+        self.0
+            .lock()
+            .map_err(|error| format!("Failed to track drag temp directory: {error}"))?
+            .insert(key.clone(), directory);
+        Ok(key)
     }
-    Ok(())
+
+    fn cleanup(&self, path: &str) -> Result<(), String> {
+        let directory = self.0
+            .lock()
+            .map_err(|error| format!("Failed to find drag temp directory: {error}"))?
+            .remove(path);
+        if let Some(directory) = directory {
+            directory
+                .close()
+                .map_err(|error| format!("Failed to remove drag temp directory: {error}"))?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -848,13 +1005,7 @@ fn apply_global_shortcuts(app_handle: &AppHandle, config: &AppConfig) -> Result<
             if event.state() == ShortcutState::Pressed {
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    // Get config state from app handle for auto-copy check
-                    let config_state = app_handle.state::<ConfigState>();
-                    // Clone what we need before moving app_handle
-                    let auto_copy = config_state.lock().unwrap().get_config().auto_copy_after_capture;
-                    drop(config_state);
-                    
-                    if let Err(e) = capture(app_handle, true, auto_copy).await {
+                    if let Err(e) = capture(app_handle, true).await {
                         log::error!("Failed to capture screenshot: {}", e);
                     }
                 });
@@ -892,6 +1043,7 @@ pub fn run() {
         .manage(ConfigState::new(config_manager))
         .manage(HistoryState::new(history_manager))
         .manage(ThumbnailState::new(thumbnail_generator))
+        .manage(DragFiles::default())
         .manage(screenshot_counter)
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -989,24 +1141,47 @@ mod tests {
         // cannot interleave with other tests that share the global cache.
         let mut cache_guard = cache.lock().unwrap();
 
-        cache_guard.insert(test_key.clone(), test_data.clone());
-        assert_eq!(cache_guard.get(&test_key).cloned(), Some(test_data));
+        cache_guard.insert(test_key.clone(), unstyled_capture(test_data.clone()));
+        assert_eq!(cache_guard.get(&test_key).unwrap().output_png(), test_data);
 
         cache_guard.remove(&test_key);
         assert!(cache_guard.get(&test_key).is_none());
+    }
+
+    fn unstyled_capture(png: Vec<u8>) -> Arc<CachedCapture> {
+        Arc::new(CachedCapture {
+            original_png: png,
+            styled: None,
+        })
+    }
+
+    #[test]
+    fn cached_capture_routes_original_and_applied_style_independently() {
+        let original = unstyled_capture(vec![1, 2, 3]);
+        assert_eq!(original.output_png(), original.original_png.as_slice());
+        assert_eq!(original.editor_gradient("dark-teal"), "dark-teal");
+
+        let styled = CachedCapture {
+            original_png: original.original_png.clone(),
+            styled: Some(StyledCapture { png: vec![4, 5, 6], gradient_id: "blue-cyan".into() }),
+        };
+        assert_eq!(styled.output_png(), [4, 5, 6]);
+        assert_eq!(styled.original_png.as_slice(), [1, 2, 3]);
+        assert_eq!(styled.editor_gradient("dark-teal"), "blue-cyan");
     }
 
     #[test]
     fn test_cache_fifo_eviction_at_capacity() {
         // Use a private map so this test is independent of the shared global
         // cache state; capture() uses the same helper on the global cache.
-        let mut map: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut map = HashMap::new();
 
         // Fill to capacity with sequential timestamp keys; nothing is evicted.
         let base: u64 = 1_700_000_000_000;
         for i in 0..MAX_CACHE_ENTRIES as u64 {
-            let evicted =
-                insert_with_fifo_eviction(&mut map, (base + i).to_string(), vec![i as u8]);
+            let evicted = insert_with_fifo_eviction(
+                &mut map, (base + i).to_string(), unstyled_capture(vec![i as u8]),
+            );
             assert_eq!(evicted, None);
         }
         assert_eq!(map.len(), MAX_CACHE_ENTRIES);
@@ -1014,7 +1189,7 @@ mod tests {
         // Each insert beyond capacity evicts and reports the oldest timestamp.
         for i in 0..5u64 {
             let key = (base + MAX_CACHE_ENTRIES as u64 + i).to_string();
-            let evicted = insert_with_fifo_eviction(&mut map, key, vec![0]);
+            let evicted = insert_with_fifo_eviction(&mut map, key, unstyled_capture(vec![0]));
             assert_eq!(evicted, Some(base + i));
             assert!(!map.contains_key(&(base + i).to_string()));
         }
@@ -1022,6 +1197,46 @@ mod tests {
         // Never exceeds the cap, and the newest entry is present.
         assert_eq!(map.len(), MAX_CACHE_ENTRIES);
         assert!(map.contains_key(&(base + MAX_CACHE_ENTRIES as u64 + 4).to_string()));
+    }
+
+    #[test]
+    fn late_capture_cannot_evict_newer_entries() {
+        let mut map = HashMap::new();
+        for timestamp in 2..=MAX_CACHE_ENTRIES + 1 {
+            insert_with_fifo_eviction(&mut map, timestamp.to_string(), unstyled_capture(vec![1]));
+        }
+
+        let evicted = insert_with_fifo_eviction(&mut map, "1".into(), unstyled_capture(vec![2]));
+
+        assert_eq!(evicted, Some(1));
+        assert_eq!(map.len(), MAX_CACHE_ENTRIES);
+        assert!(!map.contains_key("1"));
+        assert!(map.contains_key("2"));
+    }
+
+    #[test]
+    fn late_capture_cannot_replace_newer_auto_copy() {
+        let mut publication = CapturePublication { last_auto_copy: 0 };
+        let mut clipboard = None;
+
+        for (timestamp, expected) in [(2, 2), (1, 2), (3, 3)] {
+            publication
+                .auto_copy_if_newer(timestamp, || {
+                    clipboard = Some(timestamp);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(clipboard, Some(expected));
+        }
+    }
+
+    #[test]
+    fn failed_auto_copy_leaves_the_last_successful_timestamp() {
+        let mut publication = CapturePublication { last_auto_copy: 1 };
+        assert!(publication
+            .auto_copy_if_newer(3, || Err("write failed".into()))
+            .is_err());
+        assert_eq!(publication.last_auto_copy, 1);
     }
 
     #[test]
@@ -1047,33 +1262,57 @@ mod tests {
     }
 
     #[test]
-    fn test_prepare_drag_file_writes_and_returns_path() {
-        let cache = SCREENSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let timestamp = 8888888888u64;
-        let test_png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    fn drag_files_with_the_same_display_name_keep_their_own_output() {
+        let files = DragFiles::default();
+        let raw = 8_888_888_800u64;
+        let styled = raw + 1;
+        let raw_capture = unstyled_capture(vec![1]);
+        let styled_capture = CachedCapture {
+            original_png: vec![2],
+            styled: Some(StyledCapture {
+                png: vec![3],
+                gradient_id: "blue-cyan".into(),
+            }),
+        };
+        let raw_path = files.prepare(raw, &raw_capture).unwrap();
+        let styled_path = files.prepare(styled, &styled_capture).unwrap();
+        let raw_file = std::path::Path::new(&raw_path);
+        let styled_file = std::path::Path::new(&styled_path);
+        assert!(raw_file.is_absolute());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = raw_file
+                .parent()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+        assert_eq!(raw_file.file_name(), styled_file.file_name());
+        assert_eq!(std::fs::read(raw_file).unwrap(), [1]);
+        assert_eq!(std::fs::read(styled_file).unwrap(), [3]);
 
-        // Hold the lock across insert + read so a concurrent cache clear (from
-        // test_screenshot_cache_operations) can't evict our entry mid-run.
-        let mut guard = cache.lock().unwrap();
-        guard.insert(timestamp.to_string(), test_png.clone());
+        files.cleanup(&raw_path).unwrap();
+        assert!(!raw_file.exists());
+        assert_eq!(std::fs::read(styled_file).unwrap(), [3]);
+        files.cleanup(&styled_path).unwrap();
+        assert!(!styled_file.exists());
+    }
 
-        let temp_path = std::env::temp_dir().join(build_screenshot_filename(timestamp, None));
-        let data = guard.get(&timestamp.to_string()).cloned().unwrap();
-        std::fs::write(&temp_path, &data).unwrap();
+    #[test]
+    fn late_drag_cleanup_keeps_the_replacement_for_the_same_capture() {
+        let files = DragFiles::default();
+        let capture = unstyled_capture(vec![1]);
+        let first = files.prepare(42, &capture).unwrap();
+        let second = files.prepare(42, &capture).unwrap();
+        assert_ne!(first, second);
 
-        assert!(temp_path.exists());
-        let read_back = std::fs::read(&temp_path).unwrap();
-        assert_eq!(read_back, test_png);
-
-        // Path should be absolute, not a file:// URL
-        let path_str = temp_path.to_string_lossy().to_string();
-        assert!(path_str.starts_with('/'));
-        assert!(!path_str.starts_with("file://"));
-        assert!(path_str.ends_with(".png"));
-
-        // Cleanup
-        std::fs::remove_file(&temp_path).unwrap();
-        guard.remove(&timestamp.to_string());
+        files.cleanup(&first).unwrap();
+        files.cleanup(&first).unwrap();
+        assert_eq!(std::fs::read(second).unwrap(), [1]);
     }
 
     #[test]
@@ -1100,16 +1339,5 @@ mod tests {
         assert_eq!(resolved, dir.join("Snipp test (1).png"));
 
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn test_cleanup_drag_file_ignores_missing() {
-        let temp_path = std::env::temp_dir().join(build_screenshot_filename(2, None));
-        let _ = std::fs::remove_file(&temp_path);
-        // Should not panic
-        if temp_path.exists() {
-            let _ = std::fs::remove_file(&temp_path);
-        }
-        assert!(!temp_path.exists());
     }
 }

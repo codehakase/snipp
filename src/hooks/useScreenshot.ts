@@ -24,6 +24,7 @@ export const useScreenshot = () => {
   useEffect(() => {
     const unlisteners: Array<() => void> = [];
     let disposed = false;
+    let latestCaptureTimestamp = 0;
     const track = (unlisten: () => void) => {
       if (disposed) {
         unlisten();
@@ -40,7 +41,10 @@ export const useScreenshot = () => {
           setScreenshots((current) =>
             newestFirst([data, ...current.filter((item) => item.timestamp !== data.timestamp)]),
           );
-          setSelectedTimestamp(data.timestamp);
+          if (data.timestamp > latestCaptureTimestamp) {
+            latestCaptureTimestamp = data.timestamp;
+            setSelectedTimestamp(data.timestamp);
+          }
           setError(null);
           setShowCount((count) => count + 1);
         }));
