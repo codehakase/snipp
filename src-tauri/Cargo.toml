@@ -39,6 +39,7 @@ tauri-plugin-drag = "2.1.0"
 log = "0.4"
 env_logger = "0.11"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+tempfile = "3.23"
 
 [profile.dev]
 incremental = true
@@ -49,6 +50,3 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
-
-[dev-dependencies]
-tempfile = "3.8"

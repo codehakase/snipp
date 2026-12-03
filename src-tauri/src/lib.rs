@@ -133,6 +133,29 @@ fn build_screenshot_filename(timestamp: u64, suffix: Option<&str>) -> String {
     }
 }
 
+fn next_capture_timestamp() -> Result<u64, String> {
+    let mut previous = LAST_CAPTURE_TIMESTAMP
+        .lock()
+        .map_err(|error| format!("Failed to allocate capture timestamp: {error}"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default();
+    *previous = now.max(previous.saturating_add(1));
+    Ok(*previous)
+}
+
+fn private_temp_dir(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 /// Appends ` (n)` when the path is taken, so same-named captures don't overwrite.
 fn resolve_unique_path(path: PathBuf) -> PathBuf {
     if !path.exists() {
@@ -190,46 +213,36 @@ async fn capture(
     };
     log::debug!("Starting screen capture (interactive={}, auto_copy={})...", interactive, auto_copy);
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or_default();
-    let timestamp = {
-        let mut previous = LAST_CAPTURE_TIMESTAMP
-            .lock()
-            .map_err(|error| format!("Failed to allocate capture timestamp: {error}"))?;
-        *previous = now.max(previous.saturating_add(1));
-        *previous
-    };
+    let directory = private_temp_dir("snipp-capture-")
+        .map_err(|error| format!("Failed to create capture temp directory: {error}"))?;
+    let temp_path = directory.path().join("capture.png");
 
-    let filename = build_screenshot_filename(timestamp, None);
-
-    let prefix = if interactive { "snipp_capture" } else { "snipp_fullscreen" };
-    let temp_path = std::env::temp_dir().join(format!("{prefix}_{}_{timestamp}.png", std::process::id()));
-    let temp_path_str = temp_path.to_string_lossy().to_string();
-
-    let mut args = vec!["-t", "png", temp_path_str.as_str()];
+    let mut command = app_handle.shell().command("screencapture");
     if interactive {
-        args.insert(0, "-i");
+        command = command.arg("-i");
     }
 
-    let shell = app_handle.shell();
-    let output = shell
-        .command("screencapture")
-        .args(args)
+    let output = command
+        .args(["-t", "png"])
+        .arg(&temp_path)
         .output()
         .await
         .map_err(|e| format!("Failed to execute screencapture: {}", e))?;
 
     if !output.status.success() {
-        let _ = std::fs::remove_file(&temp_path);
         return Err("Screenshot capture was cancelled or failed".to_string());
     }
 
-    let prepared =
-        tokio::task::spawn_blocking(move || prepare_capture(temp_path, gradient_id, auto_copy))
-            .await
-            .map_err(|error| format!("Screenshot processing task failed: {error}"))??;
+    let timestamp = next_capture_timestamp()?;
+    let filename = build_screenshot_filename(timestamp, None);
+    let prepared = tokio::task::spawn_blocking(move || {
+        let original_png = std::fs::read(temp_path)
+            .map_err(|error| format!("Failed to read captured screenshot: {error}"));
+        drop(directory);
+        prepare_capture(original_png?, gradient_id, auto_copy)
+    })
+    .await
+    .map_err(|error| format!("Screenshot processing task failed: {error}"))??;
     let screenshot_data = ScreenshotData {
         base64_image: prepared.base64_image,
         filename,
@@ -256,14 +269,10 @@ struct PreparedCapture {
 }
 
 fn prepare_capture(
-    path: PathBuf,
+    original_png: Vec<u8>,
     gradient_id: Option<String>,
     auto_copy: bool,
 ) -> Result<PreparedCapture, String> {
-    let original_png = std::fs::read(&path);
-    let _ = std::fs::remove_file(path);
-    let original_png =
-        original_png.map_err(|error| format!("Failed to read captured screenshot: {error}"))?;
     if original_png.is_empty() {
         return Err("No image data captured".into());
     }
@@ -917,33 +926,55 @@ async fn copy_edited_screenshot(
 }
 
 #[tauri::command]
-async fn prepare_drag_file(timestamp: u64) -> Result<String, String> {
+async fn prepare_drag_file(app_handle: AppHandle, timestamp: u64) -> Result<String, String> {
     let capture = pending_capture(&timestamp.to_string())?;
-    let directory = drag_file_directory(timestamp);
-    std::fs::create_dir_all(&directory)
-        .map_err(|e| format!("Failed to create drag temp directory: {e}"))?;
-    let temp_path = directory.join(build_screenshot_filename(timestamp, None));
-
-    if let Err(error) = std::fs::write(&temp_path, capture.output_png()) {
-        let _ = std::fs::remove_file(&temp_path);
-        let _ = std::fs::remove_dir(&directory);
-        return Err(format!("Failed to write drag temp file: {error}"));
-    }
-
-    Ok(temp_path.to_string_lossy().to_string())
+    tokio::task::spawn_blocking(move || {
+        app_handle.state::<DragFiles>().prepare(timestamp, &capture)
+    })
+    .await
+    .map_err(|error| format!("Drag file preparation task failed: {error}"))?
 }
 
 #[tauri::command]
-async fn cleanup_drag_file(timestamp: u64) -> Result<(), String> {
-    let directory = drag_file_directory(timestamp);
-    let _ = std::fs::remove_file(directory.join(build_screenshot_filename(timestamp, None)));
-    let _ = std::fs::remove_dir(directory);
-    Ok(())
+async fn cleanup_drag_file(app_handle: AppHandle, path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || app_handle.state::<DragFiles>().cleanup(&path))
+        .await
+        .map_err(|error| format!("Drag file cleanup task failed: {error}"))?
 }
 
-fn drag_file_directory(timestamp: u64) -> PathBuf {
-    // Capture display names only include seconds. Separate pending files by capture ID.
-    std::env::temp_dir().join(format!("snipp-drag-{}-{timestamp}", std::process::id()))
+#[derive(Default)]
+struct DragFiles(Mutex<HashMap<String, tempfile::TempDir>>);
+
+impl DragFiles {
+    fn prepare(&self, timestamp: u64, capture: &CachedCapture) -> Result<String, String> {
+        let directory = private_temp_dir("snipp-drag-")
+            .map_err(|error| format!("Failed to create drag temp directory: {error}"))?;
+        let path = directory.path().join(build_screenshot_filename(timestamp, None));
+        let key = path
+            .to_str()
+            .ok_or("Drag temp path is not valid UTF-8")?
+            .to_owned();
+        std::fs::write(&path, capture.output_png())
+            .map_err(|error| format!("Failed to write drag temp file: {error}"))?;
+        self.0
+            .lock()
+            .map_err(|error| format!("Failed to track drag temp directory: {error}"))?
+            .insert(key.clone(), directory);
+        Ok(key)
+    }
+
+    fn cleanup(&self, path: &str) -> Result<(), String> {
+        let directory = self.0
+            .lock()
+            .map_err(|error| format!("Failed to find drag temp directory: {error}"))?
+            .remove(path);
+        if let Some(directory) = directory {
+            directory
+                .close()
+                .map_err(|error| format!("Failed to remove drag temp directory: {error}"))?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1012,6 +1043,7 @@ pub fn run() {
         .manage(ConfigState::new(config_manager))
         .manage(HistoryState::new(history_manager))
         .manage(ThumbnailState::new(thumbnail_generator))
+        .manage(DragFiles::default())
         .manage(screenshot_counter)
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -1229,35 +1261,58 @@ mod tests {
         assert_eq!(filename.len(), 37);
     }
 
-    #[tokio::test]
-    async fn drag_files_with_the_same_display_name_keep_their_own_output() {
-        let cache = SCREENSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    #[test]
+    fn drag_files_with_the_same_display_name_keep_their_own_output() {
+        let files = DragFiles::default();
         let raw = 8_888_888_800u64;
         let styled = raw + 1;
+        let raw_capture = unstyled_capture(vec![1]);
+        let styled_capture = CachedCapture {
+            original_png: vec![2],
+            styled: Some(StyledCapture {
+                png: vec![3],
+                gradient_id: "blue-cyan".into(),
+            }),
+        };
+        let raw_path = files.prepare(raw, &raw_capture).unwrap();
+        let styled_path = files.prepare(styled, &styled_capture).unwrap();
+        let raw_file = std::path::Path::new(&raw_path);
+        let styled_file = std::path::Path::new(&styled_path);
+        assert!(raw_file.is_absolute());
+        #[cfg(unix)]
         {
-            let mut guard = cache.lock().unwrap();
-            guard.insert(raw.to_string(), unstyled_capture(vec![1]));
-            guard.insert(styled.to_string(), Arc::new(CachedCapture {
-                original_png: vec![2],
-                styled: Some(StyledCapture { png: vec![3], gradient_id: "blue-cyan".into() }),
-            }));
+            use std::os::unix::fs::PermissionsExt;
+            let mode = raw_file
+                .parent()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0);
         }
+        assert_eq!(raw_file.file_name(), styled_file.file_name());
+        assert_eq!(std::fs::read(raw_file).unwrap(), [1]);
+        assert_eq!(std::fs::read(styled_file).unwrap(), [3]);
 
-        let raw_path = PathBuf::from(prepare_drag_file(raw).await.unwrap());
-        let styled_path = PathBuf::from(prepare_drag_file(styled).await.unwrap());
-        assert!(raw_path.is_absolute());
-        assert_eq!(raw_path.file_name(), styled_path.file_name());
-        assert_eq!(std::fs::read(&raw_path).unwrap(), [1]);
-        assert_eq!(std::fs::read(&styled_path).unwrap(), [3]);
+        files.cleanup(&raw_path).unwrap();
+        assert!(!raw_file.exists());
+        assert_eq!(std::fs::read(styled_file).unwrap(), [3]);
+        files.cleanup(&styled_path).unwrap();
+        assert!(!styled_file.exists());
+    }
 
-        cleanup_drag_file(raw).await.unwrap();
-        assert!(!raw_path.exists());
-        assert_eq!(std::fs::read(&styled_path).unwrap(), [3]);
-        cleanup_drag_file(styled).await.unwrap();
+    #[test]
+    fn late_drag_cleanup_keeps_the_replacement_for_the_same_capture() {
+        let files = DragFiles::default();
+        let capture = unstyled_capture(vec![1]);
+        let first = files.prepare(42, &capture).unwrap();
+        let second = files.prepare(42, &capture).unwrap();
+        assert_ne!(first, second);
 
-        let mut guard = cache.lock().unwrap();
-        guard.remove(&raw.to_string());
-        guard.remove(&styled.to_string());
+        files.cleanup(&first).unwrap();
+        files.cleanup(&first).unwrap();
+        assert_eq!(std::fs::read(second).unwrap(), [1]);
     }
 
     #[test]
@@ -1284,11 +1339,5 @@ mod tests {
         assert_eq!(resolved, dir.join("Snipp test (1).png"));
 
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn test_cleanup_drag_file_ignores_missing() {
-        cleanup_drag_file(2).await.unwrap();
-        assert!(!drag_file_directory(2).exists());
     }
 }

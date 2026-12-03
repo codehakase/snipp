@@ -43,15 +43,11 @@ impl AppConfig {
         if config_path.exists() {
             let contents = std::fs::read_to_string(config_path)?;
             let mut config: AppConfig = serde_json::from_str(&contents)?;
-            let hotkey_changed = config.normalize_hotkeys();
-            let gradient_changed = config.normalize_gradient();
-            if hotkey_changed {
+            if config.normalize_hotkeys() {
                 config.save_to_path(config_path)?;
-            } else if gradient_changed {
-                if let Err(error) = config.save_to_path(config_path) {
-                    log::warn!("Could not save default gradient fallback: {error}");
-                }
             }
+            // Use the fallback until the user next saves their preferences.
+            config.normalize_gradient();
             Ok(config)
         } else {
             let mut config = AppConfig::default();
@@ -92,12 +88,10 @@ impl AppConfig {
         changed
     }
 
-    fn normalize_gradient(&mut self) -> bool {
-        if is_gradient_preset(&self.default_gradient_id) {
-            return false;
+    fn normalize_gradient(&mut self) {
+        if !is_gradient_preset(&self.default_gradient_id) {
+            self.default_gradient_id = default_gradient_setting();
         }
-        self.default_gradient_id = default_gradient_setting();
-        true
     }
 }
 
@@ -300,16 +294,13 @@ mod tests {
         assert!(manager.update_config(config.clone()).is_err());
         assert!(!manager.get_config().auto_apply_capture_background);
 
-        assert!(config.normalize_gradient());
+        config.normalize_gradient();
         assert_eq!(config.default_gradient_id, default_gradient_id());
         assert!(config.auto_apply_capture_background);
     }
 
     #[test]
-    #[cfg(unix)]
-    fn unknown_gradient_in_read_only_config_loads_with_the_default() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn unknown_gradient_falls_back_without_rewriting_config() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let config = AppConfig {
@@ -318,12 +309,12 @@ mod tests {
             ..AppConfig::default()
         };
         config.save_to_path(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
-        assert!(config.save_to_path(&path).is_err());
+        let saved = std::fs::read(&path).unwrap();
 
         let loaded = AppConfig::load_from_path(&path).unwrap();
         assert_eq!(loaded.default_gradient_id, default_gradient_id());
         assert!(loaded.auto_apply_capture_background);
+        assert_eq!(std::fs::read(path).unwrap(), saved);
     }
 
     #[test]

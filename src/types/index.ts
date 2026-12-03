@@ -39,7 +39,7 @@ export interface TauriCommand {
   save_edited_screenshot: (args: { base64Image: string; timestamp: number }) => Promise<string>;
   copy_edited_screenshot: (args: { base64Image: string; timestamp: number }) => Promise<void>;
   prepare_drag_file: (args: { timestamp: number }) => Promise<string>;
-  cleanup_drag_file: (args: { timestamp: number }) => Promise<void>;
+  cleanup_drag_file: (args: { path: string }) => Promise<void>;
   get_recent_screenshots: () => Promise<Array<Record<string, unknown>>>;
   copy_screenshot_from_path: (args: { filePath: string }) => Promise<void>;
   open_in_finder: (args: { filePath: string }) => Promise<void>;
