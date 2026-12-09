@@ -41,6 +41,11 @@ env_logger = "0.11"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 tempfile = "3.23"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPasteboard"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSString"] }
+
 [profile.dev]
 incremental = true
 

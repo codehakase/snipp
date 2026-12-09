@@ -1,5 +1,4 @@
 use tauri::{App, AppHandle, Emitter, Listener, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
-use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_shell::ShellExt;
 use tauri_plugin_dialog::DialogExt;
 use std::path::PathBuf;
@@ -95,6 +94,7 @@ pub(crate) fn has_pending_captures() -> bool {
         .unwrap_or(false)
 }
 
+mod clipboard;
 mod config;
 mod history;
 mod screenshot_background;
@@ -239,7 +239,7 @@ async fn capture(
         let original_png = std::fs::read(temp_path)
             .map_err(|error| format!("Failed to read captured screenshot: {error}"));
         drop(directory);
-        prepare_capture(original_png?, gradient_id, auto_copy)
+        prepare_capture(original_png?, gradient_id)
     })
     .await
     .map_err(|error| format!("Screenshot processing task failed: {error}"))??;
@@ -254,7 +254,7 @@ async fn capture(
         &app_handle,
         &screenshot_data,
         prepared.capture,
-        prepared.clipboard_image,
+        auto_copy,
     )
     .await?;
     record_successful_capture(&app_handle).await;
@@ -265,13 +265,11 @@ async fn capture(
 struct PreparedCapture {
     capture: CachedCapture,
     base64_image: String,
-    clipboard_image: Option<tauri::image::Image<'static>>,
 }
 
 fn prepare_capture(
     original_png: Vec<u8>,
     gradient_id: Option<String>,
-    auto_copy: bool,
 ) -> Result<PreparedCapture, String> {
     if original_png.is_empty() {
         return Err("No image data captured".into());
@@ -289,21 +287,9 @@ fn prepare_capture(
     });
     let capture = CachedCapture { original_png, styled };
     let base64_image = BASE64_STANDARD.encode(capture.output_png());
-    let clipboard_image = if auto_copy {
-        match decode_clipboard_image(capture.output_png()) {
-            Ok(image) => Some(image),
-            Err(error) => {
-                log::error!("Auto-copy failed: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
     Ok(PreparedCapture {
         capture,
         base64_image,
-        clipboard_image,
     })
 }
 
@@ -311,18 +297,19 @@ async fn publish_capture(
     app_handle: &AppHandle,
     screenshot: &ScreenshotData,
     capture: CachedCapture,
-    clipboard_image: Option<tauri::image::Image<'static>>,
+    auto_copy: bool,
 ) -> Result<(), String> {
     // Keep cache changes, their shelf events, and auto-copy in the same order.
     // Image processing is complete before a capture takes this lock.
     let mut publication = CAPTURE_PUBLICATION.lock().await;
     let timestamp = screenshot.timestamp;
     let cache = SCREENSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let capture = Arc::new(capture);
     let evicted = {
         let mut cache_guard = cache
             .lock()
             .map_err(|error| format!("Failed to cache screenshot: {error}"))?;
-        insert_with_fifo_eviction(&mut cache_guard, timestamp.to_string(), Arc::new(capture))
+        insert_with_fifo_eviction(&mut cache_guard, timestamp.to_string(), Arc::clone(&capture))
     };
 
     if evicted == Some(timestamp) {
@@ -344,9 +331,9 @@ async fn publish_capture(
         }
     }
 
-    if let Some(image) = clipboard_image {
+    if auto_copy {
         if let Err(error) = publication.auto_copy_if_newer(timestamp, || {
-            write_clipboard_image(app_handle, &image)?;
+            clipboard::write_png(app_handle, capture.output_png())?;
             log::debug!("Auto-copied screenshot to clipboard after capture");
             Ok(())
         }) {
@@ -452,26 +439,6 @@ async fn show_popup_window(app_handle: &AppHandle, screenshot_data: &ScreenshotD
     Ok(())
 }
 
-fn write_png_bytes_to_clipboard(app_handle: &AppHandle, png_bytes: &[u8]) -> Result<(), String> {
-    write_clipboard_image(app_handle, &decode_clipboard_image(png_bytes)?)
-}
-
-fn decode_clipboard_image(png_bytes: &[u8]) -> Result<tauri::image::Image<'static>, String> {
-    let decoded = image::load_from_memory(png_bytes)
-        .map_err(|e| format!("Failed to decode image data: {}", e))?;
-    let rgba = decoded.into_rgba8();
-    let (width, height) = rgba.dimensions();
-    Ok(tauri::image::Image::new_owned(rgba.into_raw(), width, height))
-}
-
-fn write_clipboard_image(app_handle: &AppHandle, image: &tauri::image::Image<'_>) -> Result<(), String> {
-    app_handle
-        .clipboard()
-        .write_image(image)
-        .map_err(|error| format!("Failed to write image to clipboard: {error}"))
-}
-
-
 #[tauri::command]
 async fn copy_to_clipboard(
     app_handle: AppHandle,
@@ -481,10 +448,7 @@ async fn copy_to_clipboard(
     
     let cache_key = timestamp.to_string();
     let capture = pending_capture(&cache_key)?;
-    let image = tokio::task::spawn_blocking(move || decode_clipboard_image(capture.output_png()))
-        .await
-        .map_err(|error| format!("Clipboard image task failed: {error}"))??;
-    write_clipboard_image(&app_handle, &image)?;
+    clipboard::write_png(&app_handle, capture.output_png())?;
     log::debug!("Successfully copied screenshot to clipboard");
 
     // Copying finishes a capture, like saving: drop it from the shelf cache.
@@ -697,7 +661,7 @@ async fn copy_screenshot_from_path(
     let image_data = std::fs::read(&file_path)
         .map_err(|e| format!("Failed to read image file: {}", e))?;
 
-    write_png_bytes_to_clipboard(&app_handle, &image_data)?;
+    clipboard::write_png(&app_handle, &image_data)?;
     log::debug!("Successfully copied screenshot to clipboard");
     Ok(())
 }
@@ -893,7 +857,7 @@ async fn save_edited_screenshot(
     };
 
     if should_auto_copy_edited {
-        if let Err(e) = write_png_bytes_to_clipboard(&app_handle, &image_data) {
+        if let Err(e) = clipboard::write_png(&app_handle, &image_data) {
             log::error!("Auto-copy edited screenshot failed: {}", e);
         } else {
             log::debug!("Auto-copied edited screenshot to clipboard after save");
@@ -920,7 +884,7 @@ async fn copy_edited_screenshot(
         .decode(&base64_image)
         .map_err(|e| format!("Failed to decode image: {}", e))?;
 
-    write_png_bytes_to_clipboard(&app_handle, &image_data)?;
+    clipboard::write_png(&app_handle, &image_data)?;
     log::debug!("Successfully copied edited screenshot to clipboard");
     Ok(())
 }
